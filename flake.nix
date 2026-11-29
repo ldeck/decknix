@@ -6,20 +6,6 @@
 
     nixpkgs-unstable.url = "github:nixos/nixpkgs/nixpkgs-unstable";
 
-    # Fast-moving packages use a separate, recent lock so updating them does
-    # not also upgrade every other pkgs.unstable consumer (notably Spec Kit).
-    nixpkgs-current.url = "github:nixos/nixpkgs/nixpkgs-unstable";
-
-    # Newer nixpkgs sourced *solely* for rustPlatform. The pinned stable
-    # (nixos-25.11) and the current nixpkgs-unstable pin both predate the
-    # crates.io vendoring fixes — #512735 (sets a non-generic User-Agent on
-    # fetchCargoVendor) and #524985 (switches importCargoLock to the
-    # static.crates.io CDN). Without them crates.io returns HTTP 403 to the
-    # generic library User-Agent during the Rust vendor phase. Scoped to the
-    # three Rust derivations (decknix-cli/hub, nix-open) so the rest of the
-    # package set is unaffected; resolved to a concrete rev by nix flake lock.
-    nixpkgs-rust.url = "github:nixos/nixpkgs/nixpkgs-unstable";
-
     nix-darwin = {
       url = "github:LnL7/nix-darwin/nix-darwin-25.11";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -35,7 +21,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    nix-parts.url = "github:hercules-ci/flake-parts";
+    flake-parts.url = "github:hercules-ci/flake-parts";
   };
 
   outputs = inputs@{ self, nixpkgs, flake-parts, ... }:
@@ -45,10 +31,7 @@
       # make 'pkgs.decknix' available to any module that uses this overlay.
       flake.overlays.default = final: prev:
         let
-          # rustPlatform pinned to nixpkgs-rust (see input comment) so the
-          # crates.io 403s during vendoring are fixed without moving the rest
-          # of the package set. Threaded into the three Rust derivations only.
-          rustPkgs = import inputs.nixpkgs-rust {
+          rustPkgs = import inputs.nixpkgs-unstable {
             inherit (final.stdenv.hostPlatform) system;
             inherit (final) config;
           };
@@ -68,9 +51,7 @@
 
       perSystem = { config, self', inputs', pkgs, system, ... }:
         let
-          # Same pinned rustPlatform as the overlay, for the flake's own
-          # 'nix build .#decknix-cli' / CI package outputs.
-          rustPkgs = import inputs.nixpkgs-rust {
+          rustPkgs = import inputs.nixpkgs-unstable {
             inherit system;
             inherit (pkgs) config;
           };
@@ -147,28 +128,15 @@
             find = import ./lib/find.nix { lib = nixpkgs.lib; };
             unstableOverlay = final: prev: let
               system = prev.stdenv.hostPlatform.system;
-              currentPkgs = import inputs.nixpkgs-current {
-                inherit system;
-                config = prev.config;
-              };
             in {
               unstable = import inputs.nixpkgs-unstable {
                 inherit system;
                 config = prev.config;
-                # Only these packages advance; Spec Kit and the rest retain
-                # the shared unstable pin. OmniWM is absent on that older pin.
-                # Gemini comes from the upstream release bundle on the current
-                # pin, since nixpkgs' source build is stuck (pkgs/gemini-cli).
-                # Antigravity, Gemini's successor, is pinned past the current
-                # pin's release for its `agy acp' server (pkgs/antigravity-cli).
-                overlays = [ (_: _: {
-                  inherit (currentPkgs) claude-code pi-coding-agent tabularis omniwm goose-cli qwen-code llama-cpp;
-                  rustPlatformCurrent = currentPkgs.rustPlatform;
-                  gemini-cli = currentPkgs.callPackage ./pkgs/gemini-cli/default.nix { };
-                  antigravity-cli = currentPkgs.callPackage ./pkgs/antigravity-cli/default.nix { };
-                  # Codex and its ACP bridge (pkgs/codex-acp) are absent on
-                  # the shared pin; the bridge bakes in this same codex.
-                  inherit (currentPkgs) codex codex-acp;
+                overlays = [ (_: uprev: {
+                  gemini-cli = uprev.callPackage ./pkgs/gemini-cli/default.nix { };
+                  antigravity-cli = uprev.callPackage ./pkgs/antigravity-cli/default.nix {
+                    inherit (uprev) antigravity-cli;
+                  };
                 }) ];
               };
             };
