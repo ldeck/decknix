@@ -1598,11 +1598,15 @@ When ACTIONABLE-ONLY is non-nil, drop already-shipped PRs and clean worktrees."
                         :session (plist-get c :session)))))
             (nreverse by-repo)))
      (lambda (a b)
-       (let ((sa (or (plist-get a :severity) 4))
+       (let ((oa (seq-count (lambda (p) (not (plist-get p :ship))) (plist-get a :pr-items)))
+             (ob (seq-count (lambda (p) (not (plist-get p :ship))) (plist-get b :pr-items)))
+             (sa (or (plist-get a :severity) 4))
              (sb (or (plist-get b :severity) 4)))
-         (if (/= sa sb)
-             (< sa sb)
-           (> (or (plist-get a :prs) 0) (or (plist-get b :prs) 0))))))))
+         (cond ((and (> oa 0) (= ob 0)) t)
+               ((and (= oa 0) (> ob 0)) nil)
+               ((/= sa sb) (< sa sb))
+               ((/= oa ob) (> oa ob))
+               (t (> (or (plist-get a :prs) 0) (or (plist-get b :prs) 0)))))))))
 
 (defun decknix--layout-team-scale-summary (session lanes)
   "Return right-hand summary for coordinator SESSION and its LANES.
@@ -1980,6 +1984,21 @@ repeated from the title, and the old sidebar showed titles."
         (plist-get pr :branch)
         (format "#%s" (plist-get pr :number)))))
 
+(defun decknix--layout-compact-pr-glyph (raw merged)
+  "Return a 2-column status glyph for RAW PR (MERGED non-nil when merged)."
+  (let* ((pri (decknix--hub-primary-status-icon raw 'wip))
+         (mod (cond ((not (string-empty-p (decknix--hub-conflict-icon raw)))
+                     (decknix--hub-conflict-icon raw))
+                    ((not (string-empty-p (decknix--hub-changes-icon raw)))
+                     (decknix--hub-changes-icon raw))
+                    ((and (not merged)
+                          (not (string-empty-p (decknix--hub-reply-icon raw))))
+                     (decknix--hub-reply-icon raw))
+                    ((not (string-empty-p (decknix--hub-approved-icon raw)))
+                     (decknix--hub-approved-icon raw))
+                    (t " "))))
+    (concat pri mod)))
+
 (defun decknix--layout-pr-row (pr width)
   "Return the rendered line for PR, fitted to WIDTH.
 
@@ -1995,42 +2014,57 @@ window, since the glyphs are the part worth keeping when space runs out."
   (let* ((raw (plist-get pr :pr))
          (merged (plist-get pr :ship))
          (compact decknix-sidebar-compact-team-lanes)
-         (icons (if (and compact merged)
-                    (decknix--hub-primary-status-icon raw 'wip)
-                  (concat (if compact "" (decknix--hub-author-icon raw))
-                          (decknix--hub-primary-status-icon raw 'wip)
-                          (decknix--hub-approved-icon raw)
-                          (decknix--hub-changes-icon raw)
-                          (decknix--hub-conflict-icon raw)
-                          (decknix--hub-stale-approval-icon raw)
-                          (decknix--hub-unresolved-icon raw)
-                          ;; A merged PR's threads are history: `↩' there
-                          ;; asked for a reply nobody owes any more.
-                          (if merged "" (decknix--hub-reply-icon raw))
-                          (decknix--hub-discussion-icon raw)
-                          (decknix--hub-activity-icons raw))))
          (ship merged)
          (shipped (eq (plist-get pr :visibility) 'shipped))
          ;; A merged PR's age says nothing; where it is in the pipeline is
          ;; the one thing left to know about it.
          (age (cond (shipped (if (plist-get ship :no-deploy) "no deploy" "shipped"))
-                    (ship (decknix-ship-label ship))
+                    (ship (let ((lbl (decknix-ship-label ship)))
+                            (if compact
+                                (car (split-string lbl " "))
+                              lbl)))
                     (t (decknix--hub-format-age (alist-get 'updated raw)))))
          (lbadge (plist-get pr :lane-badge))
-         (indent (if compact "   " "    "))
-         (age-fmt (if compact "%s" "%-3s"))
-         (lead (concat (format (concat "%s%s " age-fmt " ") indent icons age)
-                       (if lbadge (concat lbadge " ") "")
-                       (format "#%s " (plist-get pr :number))))
-         (room (max 1 (- width (string-width lead))))
          (raw-title (decknix--layout-item-title pr))
-         (title (if compact
-                    (replace-regexp-in-string "\\`\\([A-Z]+-[0-9]+\\): +" "\\1 " raw-title)
-                  raw-title))
-         (title (if (> (string-width title) room)
-                    (concat (truncate-string-to-width title (max 1 (1- room))) "…")
-                  title))
-         (row (concat lead (propertize title 'face 'shadow)))
+         (row
+          (if compact
+              (let* ((glyph (decknix--layout-compact-pr-glyph raw merged))
+                     (lead (concat "     "
+                                   (if lbadge (concat lbadge " ") "")
+                                   glyph " "
+                                   (propertize (format "#%s " (plist-get pr :number))
+                                               'face 'default)))
+                     (right (concat " " (if ship age (propertize age 'face 'font-lock-comment-face))))
+                     (clean-title (replace-regexp-in-string
+                                   "\\`[A-Za-z][A-Za-z0-9]+-[0-9]+\\(?:: +\\| +\\)" ""
+                                   raw-title))
+                     (room (max 1 (- width (string-width lead) (string-width right))))
+                     (tstr (if (> (string-width clean-title) room)
+                               (concat (truncate-string-to-width clean-title (max 1 (1- room))) "…")
+                             clean-title))
+                     (pad (max 0 (- width (string-width lead) (string-width tstr) (string-width right)))))
+                (concat lead
+                        (propertize tstr 'face 'shadow)
+                        (make-string pad ?\s)
+                        right))
+            (let* ((icons (concat (decknix--hub-author-icon raw)
+                                  (decknix--hub-primary-status-icon raw 'wip)
+                                  (decknix--hub-approved-icon raw)
+                                  (decknix--hub-changes-icon raw)
+                                  (decknix--hub-conflict-icon raw)
+                                  (decknix--hub-stale-approval-icon raw)
+                                  (decknix--hub-unresolved-icon raw)
+                                  (if merged "" (decknix--hub-reply-icon raw))
+                                  (decknix--hub-discussion-icon raw)
+                                  (decknix--hub-activity-icons raw)))
+                   (lead (concat (format "    %s %-3s " icons age)
+                                 (if lbadge (concat lbadge " ") "")
+                                 (format "#%s " (plist-get pr :number))))
+                   (room (max 1 (- width (string-width lead))))
+                   (tstr (if (> (string-width raw-title) room)
+                             (concat (truncate-string-to-width raw-title (max 1 (1- room))) "…")
+                           raw-title)))
+              (concat lead (propertize tstr 'face 'shadow)))))
          (row (if shipped
                   (propertize (substring-no-properties row) 'face 'font-lock-comment-face)
                 row)))
@@ -2043,7 +2077,7 @@ window, since the glyphs are the part worth keeping when space runs out."
                                                         ship (float-time))))
                                              (if note (format " (%s)" note) ""))
                                            "\n" (alist-get 'title raw "")))
-      row)))
+      (propertize row 'help-echo (or (alist-get 'title raw) raw-title)))))
 
 (defun decknix--layout-render-claim (line-num width claim session
                                              &optional provenance)
@@ -2075,10 +2109,11 @@ session.  Keeps the sharing visible without repeating the whole subtree."
 PROVENANCE marks whether this association is evidence or a guess."
   (let* ((prs (plist-get claim :pr-items))
          (wts (plist-get claim :wt-items))
+         (sev (plist-get claim :severity))
          (repo-glyph (if decknix-sidebar-use-nerd-icons
-                         (decknix--layout-nerd-icon #xe702 "#f7768e")
+                         (decknix--layout-nerd-icon #xe702 (if (eql sev 0) "#ff5f5f" "#f7768e"))
                        "⇡"))
-         (left (format "  %s%s %s"
+         (left (format (if decknix-sidebar-compact-team-lanes " %s%s %s" "   %s%s %s")
                        (decknix--layout-provenance-mark provenance)
                        repo-glyph
                        (plist-get claim :repo)))
@@ -2107,49 +2142,118 @@ PROVENANCE marks whether this association is evidence or a guess."
                  (decknix--layout-expanded-p expand-key)))
          (shown-prs (nth 0 split))
          (shown-wts (nth 1 split))
-         (held (nth 2 split)))
+         (held (nth 2 split))
+         (single-merged-pr (and decknix-sidebar-compact-team-lanes
+                                (null shown-wts)
+                                (= (length shown-prs) 1)
+                                (plist-get (car shown-prs) :ship)
+                                (car shown-prs))))
     (ignore prs wts)
-    (let* ((sev (plist-get filtered-claim :severity))
-           (base-face (cond ((not (eq provenance 'observed))
-                             (decknix--layout-provenance-face provenance))
-                            ((and decknix-sidebar-compact-team-lanes
-                                  (not (eql sev 0)))
-                             'default)
-                            (t (decknix--layout-severity-face sev))))
-           (hdr (propertize (concat left (make-string pad ?\s) right)
-                            'face base-face
-                            'decknix-layout-claim claim
-                            'decknix-layout-expand-key expand-key
-                            'decknix-layout-provenance provenance
-                            'decknix-layout-session session
-                            'agent-shell-workspace-buffer
-                            (and session (decknix--layout-session-buffer session)))))
-      (when (and decknix-sidebar-compact-team-lanes (eq provenance 'observed) (not (eql sev 0)))
-        (when (and (not decknix-sidebar-use-nerd-icons) (string-match "⇡" hdr))
-          (put-text-property (match-beginning 0) (match-end 0) 'face '(:foreground "#7dcfff") hdr))
-        (when (and decknix-sidebar-use-nerd-icons (string-match (string #xe702) hdr))
-          (put-text-property (match-beginning 0) (match-end 0)
-                             'face '(:family "JetBrainsMono Nerd Font Mono" :foreground "#f7768e")
-                             hdr))
-        (put-text-property (- (length hdr) (length right)) (length hdr)
-                           'face 'font-lock-comment-face hdr))
-      (insert hdr "\n"))
-    (setq line-num (1+ line-num))
-    (let* ((lines-of (mapcar (lambda (pr) (cons pr (decknix--layout-pr-ship-info pr)))
-                             shown-prs))
-           (entries (decknix--layout-fold-prs
-                     shown-prs (lambda (pr) (cddr (assq pr lines-of))))))
-      (dolist (entry entries)
-        (if (plist-get entry :pr)
-            (setq line-num (decknix--layout-render-pr
-                            line-num width (plist-get entry :pr)
-                            (cadr (assq (plist-get entry :pr) lines-of))))
-          (setq line-num (decknix--layout-render-fold
-                          line-num width entry
-                          (cadr (assq (car (plist-get entry :prs)) lines-of))
-                          (concat "fold:" (or (nth 0 session) "") ":"
-                                  (or (plist-get claim :repo) "") ":"
-                                  (format "%S" (plist-get entry :fold))))))))
+    (if single-merged-pr
+        (let* ((mpr single-merged-pr)
+               (lbadge (plist-get mpr :lane-badge))
+               (lsess (or (plist-get mpr :lane-session) session))
+               (stage (car (split-string (decknix-ship-label (plist-get mpr :ship)) " ")))
+               (mright (concat (if lbadge (concat lbadge " ") "")
+                               (propertize (format "#%s " (plist-get mpr :number)) 'face 'shadow)
+                               stage))
+               (mpad (max 1 (- width (string-width left) (string-width mright))))
+               (mhdr (propertize (concat left (make-string mpad ?\s) mright)
+                                 'face '(:foreground "#c0caf5")
+                                 'decknix-layout-pr mpr
+                                 'decknix-layout-session lsess
+                                 'agent-shell-workspace-buffer
+                                 (and lsess (decknix--layout-session-buffer lsess))
+                                 'decknix-hub-type 'wip
+                                 'decknix-hub-repo (plist-get mpr :repo)
+                                 'decknix-hub-number (plist-get mpr :number)
+                                 'decknix-hub-url (alist-get 'url (plist-get mpr :pr))
+                                 'help-echo (alist-get 'title (plist-get mpr :pr) ""))))
+          (when (and decknix-sidebar-use-nerd-icons (string-match (string #xe702) mhdr))
+            (put-text-property (match-beginning 0) (match-end 0)
+                               'face (list :family "JetBrainsMono Nerd Font Mono"
+                                           :foreground "#f7768e")
+                               mhdr))
+          (insert mhdr "\n")
+          (setq line-num (1+ line-num)))
+      (let* ((fsev (plist-get filtered-claim :severity))
+             (base-face (cond ((not (eq provenance 'observed))
+                               (decknix--layout-provenance-face provenance))
+                              (decknix-sidebar-compact-team-lanes
+                               '(:foreground "#c0caf5" :weight semi-bold))
+                              (t (decknix--layout-severity-face fsev))))
+             (hdr (propertize (concat left (make-string pad ?\s) right)
+                              'face base-face
+                              'decknix-layout-claim claim
+                              'decknix-layout-expand-key expand-key
+                              'decknix-layout-provenance provenance
+                              'decknix-layout-session session
+                              'agent-shell-workspace-buffer
+                              (and session (decknix--layout-session-buffer session)))))
+        (when (and decknix-sidebar-compact-team-lanes (eq provenance 'observed))
+          (when (and (not decknix-sidebar-use-nerd-icons) (string-match "⇡" hdr))
+            (put-text-property (match-beginning 0) (match-end 0)
+                               'face (list :foreground (if (eql fsev 0) "#ff5f5f" "#7dcfff")) hdr))
+          (when (and decknix-sidebar-use-nerd-icons (string-match (string #xe702) hdr))
+            (put-text-property (match-beginning 0) (match-end 0)
+                               'face (list :family "JetBrainsMono Nerd Font Mono"
+                                           :foreground (if (eql fsev 0) "#ff5f5f" "#f7768e"))
+                               hdr))
+          (put-text-property (- (length hdr) (length right)) (length hdr)
+                             'face 'font-lock-comment-face hdr))
+        (insert hdr "\n")
+        (setq line-num (1+ line-num))
+        (if (and decknix-sidebar-compact-team-lanes
+                 (eq decknix-sidebar-wip-detail-mode 'actionable))
+            (let* ((open-prs (seq-remove (lambda (p) (plist-get p :ship)) shown-prs))
+                   (merged-prs (seq-filter (lambda (p) (plist-get p :ship)) shown-prs))
+                   (mkey (concat "mfold:" (or (nth 0 session) "") ":" (or (plist-get claim :repo) "")))
+                   (mopen (decknix--layout-expanded-p mkey)))
+              (dolist (opr open-prs)
+                (setq line-num (decknix--layout-render-pr line-num width opr nil t)))
+              (cond
+               ((= (length merged-prs) 1)
+                (setq line-num (decknix--layout-render-pr line-num width (car merged-prs) nil t)))
+               ((> (length merged-prs) 1)
+                (let* ((stages (delete-dups
+                                (mapcar (lambda (p)
+                                          (car (split-string
+                                                (substring-no-properties
+                                                 (decknix-ship-label (plist-get p :ship)))
+                                                " ")))
+                                        merged-prs)))
+                       (ftext (truncate-string-to-width
+                               (format "     %s %d merged · %s"
+                                       (if mopen "▾" "▸")
+                                       (length merged-prs)
+                                       (string-join stages ", "))
+                               width nil nil "…")))
+                  (insert (propertize ftext
+                                      'face 'font-lock-comment-face
+                                      'decknix-layout-expand-key mkey
+                                      'help-echo (concat (mapconcat (lambda (p) (format "#%s" (plist-get p :number)))
+                                                                    merged-prs " ")
+                                                         "\nRET or TAB to expand merged PRs"))
+                          "\n")
+                  (setq line-num (1+ line-num))
+                  (when mopen
+                    (dolist (mpr merged-prs)
+                      (setq line-num (decknix--layout-render-pr line-num width mpr nil t))))))))
+          (let* ((lines-of (mapcar (lambda (pr) (cons pr (decknix--layout-pr-ship-info pr)))
+                                   shown-prs))
+                 (entries (decknix--layout-fold-prs
+                           shown-prs (lambda (pr) (cddr (assq pr lines-of))))))
+            (dolist (entry entries)
+              (if (plist-get entry :pr)
+                  (setq line-num (decknix--layout-render-pr
+                                  line-num width (plist-get entry :pr)
+                                  (cadr (assq (plist-get entry :pr) lines-of))))
+                (setq line-num (decknix--layout-render-fold
+                                line-num width entry
+                                (cadr (assq (car (plist-get entry :prs)) lines-of))
+                                (concat "fold:" (or (nth 0 session) "") ":"
+                                        (or (plist-get claim :repo) "") ":"
+                                        (format "%S" (plist-get entry :fold)))))))))))
     (dolist (wt shown-wts)
       (let ((lbadge (plist-get wt :lane-badge))
             (lsess (or (plist-get wt :lane-session) session)))
