@@ -7,8 +7,9 @@ let
   vimProfile = config.decknix.editors.vim.profile;
 
   # Emacs flavour & profile tiers
-  emacsFlavour = config.decknix.editors.emacs.flavour;
-  emacsProfile = config.decknix.editors.emacs.profile;
+  emacsCfg = config.decknix.editors.emacs;
+  emacsFlavour = emacsCfg.flavour;
+  emacsProfile = emacsCfg.profile;
 
   # Emacs tier membership
   # Each module lists the minimum tier that includes it
@@ -68,9 +69,65 @@ in {
                     adoption tiers 1 to 3.
         - deckmacs: Full opinionated deckmacs distribution, launchd daemon, and
                     agent-shell workspace/boards/hub. Default for adoption tier 4+.
-        - custom:   Install the Nix-managed Emacs binary onto PATH while leaving
-                    `~/.emacs.d` and `~/.config/emacs` untouched for your own
-                    configuration (Doom, Spacemacs, or custom `init.el`).
+        - custom:   Bring your own Emacs derivation or configuration: point
+                    `decknix.editors.emacs.package` at a nixpkgs Emacs or a
+                    custom flake derivation, and optionally supply `extraPackages`,
+                    `extraConfig`, or `configSource` (linked to `~/.config/emacs`
+                    or `~/.emacs.d`).
+      '';
+    };
+
+    emacs.package = mkOption {
+      type = types.package;
+      default = pkgs.emacs;
+      defaultText = literalExpression "pkgs.emacs";
+      description = ''
+        The Emacs package or custom flake derivation to install when `flavour`
+        is `"basic"` or `"custom"` (for example `pkgs.emacs30`,
+        `pkgs.emacs-pgtk`, or `inputs.my-emacs.packages.''${system}.default`).
+      '';
+    };
+
+    emacs.extraPackages = mkOption {
+      type = hm.types.selectorFunction;
+      default = _epkgs: [ ];
+      defaultText = literalExpression "_epkgs: [ ]";
+      example = literalExpression "epkgs: with epkgs; [ magit vertico vterm ]";
+      description = ''
+        Extra Emacs packages bundled into `programs.emacs` when `flavour` is
+        `"custom"` (or added alongside the starter set when `flavour` is `"basic"`).
+      '';
+    };
+
+    emacs.extraConfig = mkOption {
+      type = types.lines;
+      default = "";
+      description = ''
+        Extra Elisp configuration appended to `programs.emacs.extraConfig` when
+        `flavour` is `"custom"` or `"basic"`.
+      '';
+    };
+
+    emacs.configSource = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      example = literalExpression "inputs.my-emacs-config";
+      description = ''
+        Optional path or flake input containing your Emacs configuration
+        directory (for example a Doom Emacs, Spacemacs, or custom `init.el`
+        tree) to link at `decknix.editors.emacs.configTarget` when `flavour`
+        is `"custom"`. When `null`, `~/.config/emacs` and `~/.emacs.d` are left
+        unmanaged.
+      '';
+    };
+
+    emacs.configTarget = mkOption {
+      type = types.str;
+      default = ".config/emacs";
+      example = ".emacs.d";
+      description = ''
+        Home-relative target directory where `decknix.editors.emacs.configSource`
+        is linked when `flavour = "custom"` and `configSource` is non-null.
       '';
     };
 
@@ -112,9 +169,9 @@ in {
     (mkIf (emacsFlavour == "basic") {
       programs.emacs = {
         enable = mkDefault true;
-        package = mkDefault pkgs.emacs;
+        package = mkDefault emacsCfg.package;
         decknix.enable = mkDefault false;
-        extraPackages = epkgs: with epkgs; [
+        extraPackages = epkgs: (with epkgs; [
           modus-themes
           exec-path-from-shell
           vertico
@@ -123,7 +180,7 @@ in {
           consult
           which-key
           magit
-        ];
+        ]) ++ (emacsCfg.extraPackages epkgs);
         extraConfig = ''
           ;;; Decknix Basic Emacs Starter Configuration
           (setq inhibit-startup-message t
@@ -151,13 +208,24 @@ in {
           (when (require 'orderless nil t)
             (setq completion-styles '(orderless basic)))
           (when (require 'which-key nil t) (which-key-mode 1))
+          ${emacsCfg.extraConfig}
         '';
       };
     })
     (mkIf (emacsFlavour == "custom" || emacsProfile == "custom") {
-      programs.emacs.enable = mkDefault true;
-      programs.emacs.package = mkDefault pkgs.emacs;
-      programs.emacs.decknix.enable = mkDefault false;
+      programs.emacs = {
+        enable = mkDefault true;
+        package = mkDefault emacsCfg.package;
+        decknix.enable = mkDefault false;
+        extraPackages = emacsCfg.extraPackages;
+        extraConfig = mkIf (emacsCfg.extraConfig != "") emacsCfg.extraConfig;
+      };
+      home.file = mkIf (emacsCfg.configSource != null) {
+        "${emacsCfg.configTarget}" = {
+          source = emacsCfg.configSource;
+          recursive = true;
+        };
+      };
     })
     (mkIf (emacsFlavour == "deckmacs" && emacsProfile != "custom") {
       programs.emacs.decknix.enable             = mkDefault true;
