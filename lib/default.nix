@@ -27,6 +27,10 @@
     # generation and eval tests pass a directory inside the flake source so
     # they evaluate purely and never see the evaluating machine's config.
     configDir ? null,
+    # Optional external Emacs distribution flake (`inputs.deckmacs` or
+    # `inputs.emacs-flake`). Auto-imports its darwinModules, homeModules /
+    # homeManagerModules, overlays.default, and packages.<system>.default.
+    emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or null),
   }:
   let
     decknix = inputs.decknix or (throw "mkSystem: inputs must include 'decknix'");
@@ -52,18 +56,38 @@
     adoption = import ./adoption.nix { inherit lib; };
     adoptionState = adoption.read (if configDir != null then configDir else loader.configDir);
     adoptionModule = adoption.module adoptionState;
+
+    emacsDarwinModules =
+      lib.optional (emacsFlake != null && (emacsFlake.darwinModules or { }) ? default)
+        emacsFlake.darwinModules.default
+      ++ lib.optional (emacsFlake != null && !((emacsFlake.darwinModules or { }) ? default) && (emacsFlake.darwinModules or { }) ? daemon)
+        emacsFlake.darwinModules.daemon;
+
+    emacsHomeModules =
+      lib.optional (emacsFlake != null && (emacsFlake.homeModules or { }) ? default)
+        emacsFlake.homeModules.default
+      ++ lib.optional (emacsFlake != null && !((emacsFlake.homeModules or { }) ? default) && (emacsFlake.homeManagerModules or { }) ? default)
+        emacsFlake.homeManagerModules.default;
+
+    emacsOverlays =
+      lib.optional (emacsFlake != null && (emacsFlake.overlays or { }) ? default)
+        emacsFlake.overlays.default;
   in {
     darwinConfigurations."default" = nix-darwin.lib.darwinSystem {
-      specialArgs = { inherit inputs; } // extraSpecialArgs;
+      specialArgs = { inherit inputs emacsFlake; } // extraSpecialArgs;
 
       modules = [
-        { nixpkgs.hostPlatform = system; }
+        {
+          nixpkgs.hostPlatform = system;
+          nixpkgs.overlays = emacsOverlays;
+        }
 
         # Framework
         decknix.darwinModules.default
         adoptionModule
         { warnings = loader.secretWarnings; }
       ]
+      ++ emacsDarwinModules
       # Org/user darwin modules
       ++ darwinModules
       # Filesystem-discovered identity modules (config.<org>.user.*)
@@ -80,12 +104,13 @@
             then "/home/${username}"
             else "/Users/${username}";
 
-          home-manager.extraSpecialArgs = { inherit inputs; } // extraSpecialArgs;
+          home-manager.extraSpecialArgs = { inherit inputs emacsFlake; } // extraSpecialArgs;
           home-manager.users.${username} = { pkgs, ... }: {
             imports = [
               decknix.homeModules.default
               adoptionModule
             ]
+            ++ emacsHomeModules
             ++ homeModules
             # Identity modules — same options available in home-manager context
             ++ loader.modules.identity

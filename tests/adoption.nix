@@ -108,9 +108,32 @@ let
     lib.assertMsg (!(builtins.tryEval (systemFor fixture).config.decknix.adoption.tier).success)
       "adoption fixture ${fixture} should be rejected but evaluated";
 
+  # Custom Emacs flake (`inputs.emacs-flake`) auto-imports home/darwin modules
+  # and defaults `flavour` to `"custom"` and `package` to its default package.
+  customEmacsSys = (self.lib.mkSystem {
+    inputs = inputs // {
+      decknix = self;
+      emacs-flake = {
+        packages.aarch64-darwin.default = pkgs.emacs;
+        homeManagerModules.default = { ... }: {
+          home.sessionVariables.CUSTOM_EMACS_FLAKE = "1";
+        };
+      };
+    };
+    settings = { username = user; hostname = "test"; system = "aarch64-darwin"; };
+    configDir = ./fixtures/adoption-tier1;
+  }).darwinConfigurations.default;
+  customEmacsHm = customEmacsSys.config.home-manager.users.${user};
+  customEmacsPassed =
+    lib.assertMsg (customEmacsHm.decknix.editors.emacs.flavour == "custom")
+      "inputs.emacs-flake should default decknix.editors.emacs.flavour to \"custom\""
+    && lib.assertMsg ((customEmacsHm.home.sessionVariables.CUSTOM_EMACS_FLAKE or "") == "1")
+      "inputs.emacs-flake.homeManagerModules.default should be imported by mkSystem";
+
   passed =
     lib.all (x: x) (lib.mapAttrsToList expectSystem cases)
-    && lib.all rejects rejected;
+    && lib.all rejects rejected
+    && customEmacsPassed;
 in
 pkgs.runCommand "decknix-adoption-tiers" { } ''
   ${lib.optionalString passed ''

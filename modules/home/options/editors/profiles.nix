@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, inputs ? { }, emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or null), ... }:
 
 with lib;
 
@@ -10,6 +10,10 @@ let
   emacsCfg = config.decknix.editors.emacs;
   emacsFlavour = emacsCfg.flavour;
   emacsProfile = emacsCfg.profile;
+
+  hostSys = pkgs.stdenv.hostPlatform.system;
+  flakePkgs = if emacsFlake != null then (emacsFlake.packages or { }).${hostSys} or { } else { };
+  flakeEmacsPkg = flakePkgs.default or flakePkgs.emacs or null;
 
   # Emacs tier membership
   # Each module lists the minimum tier that includes it
@@ -55,10 +59,10 @@ in {
     emacs.flavour = mkOption {
       type = types.enum [ "none" "basic" "deckmacs" "custom" ];
       default =
-        if config.decknix.editors.emacs.profile == "custom" then "custom"
-        else if config.decknix.adoption.components.emacs.enable then "deckmacs"
+        if config.decknix.editors.emacs.profile == "custom" || (inputs ? emacs-flake) then "custom"
+        else if (inputs ? deckmacs) || config.decknix.adoption.components.emacs.enable then "deckmacs"
         else "basic";
-      defaultText = literalExpression ''if config.decknix.adoption.components.emacs.enable then "deckmacs" else "basic"'';
+      defaultText = literalExpression ''if inputs ? emacs-flake then "custom" else if inputs ? deckmacs || config.decknix.adoption.components.emacs.enable then "deckmacs" else "basic"'';
       description = ''
         Which Emacs distribution flavour to configure:
 
@@ -67,20 +71,21 @@ in {
                     modus-themes, vertico/orderless/consult, magit, and which-key;
                     no background daemon or agent-shell workspace). Default for
                     adoption tiers 1 to 3.
-        - deckmacs: Full opinionated deckmacs distribution, launchd daemon, and
-                    agent-shell workspace/boards/hub. Default for adoption tier 4+.
-        - custom:   Bring your own Emacs derivation or configuration: point
-                    `decknix.editors.emacs.package` at a nixpkgs Emacs or a
-                    custom flake derivation, and optionally supply `extraPackages`,
-                    `extraConfig`, or `configSource` (linked to `~/.config/emacs`
-                    or `~/.emacs.d`).
+        - deckmacs: Full opinionated deckmacs distribution (`inputs.deckmacs`),
+                    launchd daemon, and agent-shell workspace/boards/hub. Default
+                    for adoption tier 4+.
+        - custom:   Bring your own Emacs flake (`inputs.emacs-flake` passed to
+                    `mkSystem`, auto-importing its `darwinModules`, `homeModules` /
+                    `homeManagerModules`, `overlays.default`, and
+                    `packages.<system>.default`) or point `decknix.editors.emacs`
+                    at a nixpkgs Emacs + `extraPackages` / `configSource`.
       '';
     };
 
     emacs.package = mkOption {
       type = types.package;
-      default = pkgs.emacs;
-      defaultText = literalExpression "pkgs.emacs";
+      default = if flakeEmacsPkg != null then flakeEmacsPkg else pkgs.emacs;
+      defaultText = literalExpression "emacsFlake.packages.\${system}.default or pkgs.emacs";
       description = ''
         The Emacs package or custom flake derivation to install when `flavour`
         is `"basic"` or `"custom"` (for example `pkgs.emacs30`,
