@@ -467,7 +467,19 @@ fn resolve_repo_root(repo_name: &str) -> Option<PathBuf> {
     {
         return Some(expand_live_path(&path));
     }
-    (repo_name == "decknix").then(|| dirs::home_dir().unwrap_or_default().join("tools/decknix"))
+    match repo_name {
+        "decknix" => {
+            let home = dirs::home_dir().unwrap_or_default();
+            let preferred = home.join("Code/ldeck/decknix");
+            Some(if preferred.exists() { preferred } else { home.join("tools/decknix") })
+        }
+        "deckmacs" => {
+            let home = dirs::home_dir().unwrap_or_default();
+            let preferred = home.join("Code/ldeck/deckmacs");
+            Some(if preferred.exists() { preferred } else { home.join("tools/deckmacs") })
+        }
+        _ => None,
+    }
 }
 
 /// Run `git -C <repo> <args>` and return trimmed stdout regardless of exit
