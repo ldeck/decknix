@@ -1,15 +1,24 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, inputs ? { }, ... }:
 
 let
+  externalDeckmacs =
+    (inputs ? deckmacs)
+    && (((inputs.deckmacs.homeModules or { }) ? default)
+        || ((inputs.deckmacs.homeManagerModules or { }) ? default));
+
   # 1. Define the recursive loading function
   loadAll = dir:
     let
       # Get a list of all files recursively (returns paths)
       files = lib.filesystem.listFilesRecursive dir;
 
-      # Filter for files ending in .nix
+      # Filter for files ending in .nix, skipping in-tree emacs modules when
+      # an external `inputs.deckmacs` flake supplies them.
       nixFiles = lib.filter
-        (file: lib.hasSuffix ".nix" (toString file))
+        (file:
+          let s = toString file; in
+          lib.hasSuffix ".nix" s
+          && !(externalDeckmacs && lib.hasInfix "/options/editors/emacs/" s))
         files;
     in
       nixFiles;

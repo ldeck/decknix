@@ -57,11 +57,15 @@
     adoptionState = adoption.read (if configDir != null then configDir else loader.configDir);
     adoptionModule = adoption.module adoptionState;
 
+    hasInTreeDarwinEmacs = builtins.pathExists ../modules/darwin/emacs.nix;
+
     emacsDarwinModules =
-      lib.optional (emacsFlake != null && (emacsFlake.darwinModules or { }) ? default)
-        emacsFlake.darwinModules.default
-      ++ lib.optional (emacsFlake != null && !((emacsFlake.darwinModules or { }) ? default) && (emacsFlake.darwinModules or { }) ? daemon)
-        emacsFlake.darwinModules.daemon;
+      lib.optionals (emacsFlake != null && (!(inputs ? deckmacs) || !hasInTreeDarwinEmacs)) (
+        lib.optional ((emacsFlake.darwinModules or { }) ? default)
+          emacsFlake.darwinModules.default
+        ++ lib.optional (!((emacsFlake.darwinModules or { }) ? default) && (emacsFlake.darwinModules or { }) ? daemon)
+          emacsFlake.darwinModules.daemon
+      );
 
     emacsHomeModules =
       lib.optional (emacsFlake != null && (emacsFlake.homeModules or { }) ? default)
