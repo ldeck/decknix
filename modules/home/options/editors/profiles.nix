@@ -6,7 +6,8 @@ let
   # Vim profile tiers
   vimProfile = config.decknix.editors.vim.profile;
 
-  # Emacs profile tiers
+  # Emacs flavour & profile tiers
+  emacsFlavour = config.decknix.editors.emacs.flavour;
   emacsProfile = config.decknix.editors.emacs.profile;
 
   # Emacs tier membership
@@ -50,6 +51,29 @@ in {
       '';
     };
 
+    emacs.flavour = mkOption {
+      type = types.enum [ "none" "basic" "deckmacs" "custom" ];
+      default =
+        if config.decknix.editors.emacs.profile == "custom" then "custom"
+        else if config.decknix.adoption.components.emacs.enable then "deckmacs"
+        else "basic";
+      defaultText = literalExpression ''if config.decknix.adoption.components.emacs.enable then "deckmacs" else "basic"'';
+      description = ''
+        Which Emacs distribution flavour to configure:
+
+        - none:     Do not install or manage Emacs.
+        - basic:    Lightweight starter Emacs (`programs.emacs` with sensible defaults,
+                    modus-themes, vertico/orderless/consult, magit, and which-key;
+                    no background daemon or agent-shell workspace). Default for
+                    adoption tiers 1 to 3.
+        - deckmacs: Full opinionated deckmacs distribution, launchd daemon, and
+                    agent-shell workspace/boards/hub. Default for adoption tier 4+.
+        - custom:   Install the Nix-managed Emacs binary onto PATH while leaving
+                    `~/.emacs.d` and `~/.config/emacs` untouched for your own
+                    configuration (Doom, Spacemacs, or custom `init.el`).
+      '';
+    };
+
     emacs.profile = mkOption {
       type = types.enum [ "minimal" "standard" "full" "custom" ];
       default = "full";
@@ -80,8 +104,63 @@ in {
       programs.vim.decknix.skim.enable = mkDefault false;
     })
 
-    # --- Emacs tiering ---
-    (mkIf (emacsProfile != "custom") {
+    # --- Emacs flavour & tiering ---
+    (mkIf (emacsFlavour == "none") {
+      programs.emacs.enable = mkDefault false;
+      programs.emacs.decknix.enable = mkDefault false;
+    })
+    (mkIf (emacsFlavour == "basic") {
+      programs.emacs = {
+        enable = mkDefault true;
+        package = mkDefault pkgs.emacs;
+        decknix.enable = mkDefault false;
+        extraPackages = epkgs: with epkgs; [
+          modus-themes
+          exec-path-from-shell
+          vertico
+          orderless
+          marginalia
+          consult
+          which-key
+          magit
+        ];
+        extraConfig = ''
+          ;;; Decknix Basic Emacs Starter Configuration
+          (setq inhibit-startup-message t
+                initial-scratch-message nil
+                ring-bell-function 'ignore
+                make-backup-files nil
+                auto-save-default nil
+                create-lockfiles nil)
+          (when (fboundp 'tool-bar-mode) (tool-bar-mode -1))
+          (when (fboundp 'scroll-bar-mode) (scroll-bar-mode -1))
+          (column-number-mode 1)
+          (global-auto-revert-mode 1)
+          (recentf-mode 1)
+          (savehist-mode 1)
+          (electric-pair-mode 1)
+          (show-paren-mode 1)
+          (set-language-environment "UTF-8")
+          (when (or (daemonp) (memq window-system '(mac ns x)))
+            (when (require 'exec-path-from-shell nil t)
+              (exec-path-from-shell-initialize)))
+          (when (require 'modus-themes nil t)
+            (load-theme 'modus-vivendi t))
+          (when (require 'vertico nil t) (vertico-mode 1))
+          (when (require 'marginalia nil t) (marginalia-mode 1))
+          (when (require 'orderless nil t)
+            (setq completion-styles '(orderless basic)))
+          (when (require 'which-key nil t) (which-key-mode 1))
+        '';
+      };
+    })
+    (mkIf (emacsFlavour == "custom" || emacsProfile == "custom") {
+      programs.emacs.enable = mkDefault true;
+      programs.emacs.package = mkDefault pkgs.emacs;
+      programs.emacs.decknix.enable = mkDefault false;
+    })
+    (mkIf (emacsFlavour == "deckmacs" && emacsProfile != "custom") {
+      programs.emacs.decknix.enable             = mkDefault true;
       programs.emacs.decknix.completion.enable  = mkDefault (emacsEnabled "completion");
       programs.emacs.decknix.editing.enable     = mkDefault (emacsEnabled "editing");
       programs.emacs.decknix.ui.enable          = mkDefault (emacsEnabled "ui");
@@ -96,9 +175,6 @@ in {
       programs.emacs.decknix.org.enable         = mkDefault (emacsEnabled "org");
       programs.emacs.decknix.http.enable        = mkDefault (emacsEnabled "http");
       programs.emacs.decknix.agentShell.enable  = mkDefault (emacsEnabled "agentShell");
-    })
-    (mkIf (emacsProfile == "custom") {
-      programs.emacs.decknix.enable = mkDefault false;
     })
   ];
 }

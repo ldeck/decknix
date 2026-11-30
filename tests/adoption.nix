@@ -39,6 +39,7 @@ let
         repo-sync = c.services.decknix.repoSync.enable;
         session-gc = c.services.decknix.sessionGc.enable;
         emacs-home = hm.programs.emacs.decknix.enable;
+        emacs-basic = hm.programs.emacs.enable && !hm.programs.emacs.decknix.enable;
         emacs-daemon = c.services.emacs.decknix.enable;
         # Home and system layers must agree on the adopted state.
         home-tier-matches = hm.decknix.adoption.tier == c.decknix.adoption.tier;
@@ -47,11 +48,12 @@ let
 
   allOn = {
     gortex = true; apps = true; fonts = true; linux-builder = true;
-    repo-sync = true; session-gc = true; emacs-home = true; emacs-daemon = true;
-    home-tier-matches = true;
+    repo-sync = true; session-gc = true; emacs-home = true; emacs-basic = false;
+    emacs-daemon = true; home-tier-matches = true;
   };
   upTo = tier: lib.mapAttrs (name: _:
     name == "home-tier-matches"
+    || (name == "emacs-basic" && tier < 4)
     || (lib.elem name [ "gortex" ] && tier >= 2)
     || (lib.elem name [ "apps" "fonts" "linux-builder" "repo-sync" "session-gc" ] && tier >= 3)
     || (lib.elem name [ "emacs-home" "emacs-daemon" ] && tier >= 4)) allOn;

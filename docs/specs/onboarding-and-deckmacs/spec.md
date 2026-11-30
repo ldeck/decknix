@@ -201,7 +201,7 @@ The carve into `packages/` (slice 8) follows the extraction (slice 7) and preced
 
 **What stays in decknix**: the CLI, hub daemon (`pkgs/decknix-hub`), session broker (`pkgs/decknix-agent-broker`, its sockets are shared with `cli/src/session.rs`), repo-sync, session-gc, `nix-open`, the shared file formats, and a simple default editor module.
 
-**Simple default in decknix**: `decknix.editors.emacs.flavour = "none" | "basic" | "deckmacs"`. `basic` is a small home-manager `programs.emacs` with a handful of well-known packages and no daemon. `basic` is the default for new installs; tier 4 selects `deckmacs` (decision 2). Existing installs with no adoption file keep `deckmacs` (section 12).
+**Simple default in decknix**: `decknix.editors.emacs.flavour = "none" | "basic" | "deckmacs" | "custom"`. `basic` is a small home-manager `programs.emacs` with a handful of well-known packages and no daemon; `custom` installs the Nix-managed Emacs binary while leaving `~/.emacs.d` and `~/.config/emacs` untouched for the user's own config. `basic` is the default for new installs (tiers 1 to 3); tier 4 selects `deckmacs` (decision 2). Existing installs with no adoption file keep `deckmacs` (section 12).
 
 **Interface between them** (the seam):
 - decknix publishes a versioned **integration contract** doc and JSON schemas for every file deckmacs reads or writes jointly with the CLI or hub: `~/.config/decknix/agent-sessions.json`, `repo-sync.json`, `hub/*.json`, `hub/worktrees.el`, `boards/`, and `$XDG_STATE_HOME/decknix/agent-sockets/` (emacs inventory section 5), plus the `--json` output of `decknix session list`, `session restore`, `repos list`, `repos sync`, `wt audit` and `wt` refresh.

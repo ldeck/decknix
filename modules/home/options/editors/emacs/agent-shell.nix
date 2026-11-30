@@ -8835,6 +8835,12 @@ returns a fresh plist so the caller's is not mutated."
                     ;; actually removes the per-line bidi cost that made
                     ;; scrolling and typing laggy.
                     (setq-local bidi-display-reordering nil)
+                    ;; Disable automatic corfu popup in agent-shell buffers:
+                    ;; `corfu--auto-complete-deferred' scans the whole buffer on
+                    ;; a 0.2s timer and stalls typing (`self-insert-command') up
+                    ;; to 2.7s in long transcripts.  Manual TAB / M-TAB
+                    ;; completion still works on demand.
+                    (setq-local corfu-auto nil)
                     ;; Auto-persist workspace on first exchange — safety net
                     ;; for sessions created via any path (upstream c, resume,
                     ;; quickaction, etc.) so they never show as "unknown".
