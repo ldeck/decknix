@@ -372,37 +372,60 @@ buffer without one protects nothing."
     (let ((p (marker-position (car comint-last-prompt))))
       (and p (<= beg p) (<= p end)))))
 
+(defun decknix--agent-chat-visible-beg (beg max-beg)
+  "Advance BEG past any `invisible' text properties, up to MAX-BEG.
+Emacs does not render an overlay's `before-string' when `overlay-start'
+sits on an invisible character (e.g. the trailing newline of
+`<shell-maker-failed-command>\\n' emitted by `shell-maker-finish-output'
+with `:success nil').  Stepping forward to the first visible character
+\(at most MAX-BEG, the start of the prompt or marker run) keeps the
+badge visible."
+  (let ((pos beg)
+        (limit (min max-beg (point-max))))
+    (while (and (< pos limit)
+                (get-text-property pos 'invisible))
+      (setq pos (next-single-property-change pos 'invisible nil limit)))
+    pos))
+
 (defun decknix--agent-chat-upsert-advice (orig category anchor-beg anchor-end beg end props)
   "Around-advice for `agent-shell-chat--upsert-overlay': keep real labels.
 Only `agent-shell-chat-me' overlays have their props guarded; agent-side
 labels and every other category pass through untouched.
+
+Advances BEG past any `invisible' characters up to ANCHOR-BEG so an
+overlay's `before-string' is never anchored inside an invisible range
+\(which causes Emacs's display engine to suppress the badge while the
+overlay's `display' property still hides the prompt text).
 
 An unusable span (see `decknix--agent-chat-label-span-usable-p') is
 declined for EVERY category, returning nil rather than calling upstream.
 Returning nil is safe: the caller pushes the result onto its `kept' list
 purely so `agent-shell-chat--gc-overlays' spares it, and there is no
 overlay to spare."
-  (if (not (decknix--agent-chat-label-span-usable-p beg end))
-      nil
-    (let ((props
-           (if (and (eq category 'agent-shell-chat-me)
-                    ;; Only the LIVE prompt's label is protected.  A second,
-                    ;; STALE prompt run (an empty submission leaves one above
-                    ;; the live one on a `session/load' resume) must be
-                    ;; allowed to blank normally -- protecting it too kept
-                    ;; two ` Me ' labels at the tail and the buffer showed no
-                    ;; usable prompt (pi session 01a083eb).  The live prompt
-                    ;; is the one `comint-last-prompt' points at; a span not
-                    ;; covering it is stale and passes through unguarded.
-                    (decknix--agent-chat-span-covers-live-prompt-p beg end))
-               (let* ((existing
-                       (car (seq-filter
-                             (lambda (o) (eq (overlay-get o 'category) category))
-                             (overlays-in anchor-beg (max anchor-end (1+ anchor-beg))))))
-                      (before (and existing (overlay-get existing 'before-string))))
-                 (decknix--agent-chat-preserve-label before props))
-             props)))
-      (funcall orig category anchor-beg anchor-end beg end props))))
+  (let ((beg (if (and (numberp beg) (numberp anchor-beg) (< beg anchor-beg))
+                 (decknix--agent-chat-visible-beg beg anchor-beg)
+               beg)))
+    (if (not (decknix--agent-chat-label-span-usable-p beg end))
+        nil
+      (let ((props
+             (if (and (eq category 'agent-shell-chat-me)
+                      ;; Only the LIVE prompt's label is protected.  A second,
+                      ;; STALE prompt run (an empty submission leaves one above
+                      ;; the live one on a `session/load' resume) must be
+                      ;; allowed to blank normally -- protecting it too kept
+                      ;; two ` Me ' labels at the tail and the buffer showed no
+                      ;; usable prompt (pi session 01a083eb).  The live prompt
+                      ;; is the one `comint-last-prompt' points at; a span not
+                      ;; covering it is stale and passes through unguarded.
+                      (decknix--agent-chat-span-covers-live-prompt-p beg end))
+                 (let* ((existing
+                         (car (seq-filter
+                               (lambda (o) (eq (overlay-get o 'category) category))
+                               (overlays-in anchor-beg (max anchor-end (1+ anchor-beg))))))
+                        (before (and existing (overlay-get existing 'before-string))))
+                   (decknix--agent-chat-preserve-label before props))
+               props)))
+        (funcall orig category anchor-beg anchor-end beg end props)))))
 
 ;; -- Chat relabel pacing ---------------------------------------------
 ;;

@@ -213,7 +213,7 @@ restart, to see what recovery WOULD do without doing it."
 (declare-function decknix--agent-session-resume
                   "decknix-agent-shell-main-session"
                   (session-id history-count &optional display-name workspace
-                   conv-key search-term))
+                   conv-key search-term background))
 (defvar decknix-agent-session-history-count)
 
 (defcustom decknix-agent-broker-reattach-on-startup t
@@ -306,10 +306,14 @@ conversation's model."
                    (decknix--agent-session-derive-name tags ws nil nil sid))))
       (when sid
         (ignore-errors
+          ;; Pass BACKGROUND = t so startup reattach creates the buffer
+          ;; with `:no-focus t' and never calls `display-buffer' into
+          ;; whichever window/tab is currently selected (e.g. replacing
+          ;; the restored coordinator session on the Agents tab).
           (decknix--agent-session-resume
            sid (if (boundp 'decknix-agent-session-history-count)
                    decknix-agent-session-history-count 0)
-           name ws conv-key))
+           name ws conv-key nil t))
         t))))
 
 (defvar decknix--broker-reattach-last-report nil

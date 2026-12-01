@@ -159,5 +159,28 @@ row on screen."
     (should (equal decknix--broker-reattach-last-report
                    '(:done 1 :no-conv 1 :no-sid 1 :dropped 0)))))
 
+(defvar decknix-agent-session-history-count)
+
+(ert-deftest decknix-reattach--one-resumes-in-background ()
+  "Startup broker reattachment must pass BACKGROUND = t so reattached
+sessions never display into or clobber the active Agents-tab window."
+  (let ((captured-args nil)
+        (decknix-agent-session-history-count 5))
+    (cl-letf (((symbol-function 'decknix--agent-broker-key-for-conv-key)
+               (lambda (_ck) "b-key"))
+              ((symbol-function 'decknix--agent-latest-session-id-for-conv-key)
+               (lambda (_ck) "sid-1"))
+              ((symbol-function 'decknix--agent-workspace-for-conv-key)
+               (lambda (_ck) "/tmp/ws"))
+              ((symbol-function 'decknix--agent-tags-resolve)
+               (lambda (_ck _sid) '("review")))
+              ((symbol-function 'decknix--agent-session-derive-name)
+               (lambda (&rest _) "review"))
+              ((symbol-function 'decknix--agent-session-resume)
+               (lambda (&rest args) (setq captured-args args))))
+      (should (decknix--broker-reattach-one "b-key" "conv-1"))
+      (should (equal '("sid-1" 5 "review" "/tmp/ws" "conv-1" nil t)
+                     captured-args)))))
+
 (provide 'decknix-agent-broker-reattach-test)
 ;;; decknix-agent-broker-reattach-test.el ends here

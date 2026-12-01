@@ -509,5 +509,30 @@ runs once, after restore, with the saved tab selected."
     (should (string-match-p "normal-width" (prin1-to-string out)))
     (should (string-match-p "window-side" (prin1-to-string out)))))
 
+(ert-deftest decknix-layout/restore-with-sessions-populates-background-tabs-directly ()
+  "When SESSIONS is non-nil, background tabs receive the resumed live
+session buffers directly in `window-state-put' rather than holding
+`*Resume: ...*' placeholders in inactive `tab-bar' window configurations."
+  (decknix-layout-test--with-fixture
+    ;; Simulate cold daemon start: sessions are not live yet at resolve
+    ;; time, and are created only when `decknix-layout--resume-entry' runs.
+    (cl-letf (((symbol-function 'decknix-layout--live-session-buffer)
+               (lambda (_entry) nil))
+              ((symbol-function 'decknix-layout--resume-entry)
+               (lambda (entry) (get-buffer (alist-get 'name entry)))))
+      (decknix-layout-restore nil t)
+      ;; Without switching tabs via `window-buffer-change-functions',
+      ;; inspect the saved window states of the inactive tabs (tab 0 and tab 2).
+      (let* ((tabs (tab-bar-tabs))
+             (tab0-names (decknix-layout--state-buffer-names (alist-get 'ws (nth 0 tabs))))
+             (tab2-names (decknix-layout--state-buffer-names (alist-get 'ws (nth 2 tabs)))))
+        (should (equal '("*Review Board*" "*Claude: session-1*") tab0-names))
+        (should (equal '("*Claude: session-6*" "*Claude: session-7*") tab2-names)))
+      (should (equal '(("*Review Board*" "*Claude: session-1*")
+                       ("*Agent Sidebar*" "*Claude: session-2*" "*Claude: session-3*"
+                        "*Claude: session-4*" "*Claude: session-5*")
+                       ("*Claude: session-6*" "*Claude: session-7*"))
+                     (decknix-layout-test--tab-buffers))))))
+
 (provide 'decknix-layout-persist-test)
 ;;; decknix-layout-persist-test.el ends here

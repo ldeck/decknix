@@ -89,7 +89,9 @@
 (declare-function agent-shell--send-request "agent-shell")
 (declare-function agent-shell--live-input-prompt-p "agent-shell")
 (declare-function agent-shell--emit-event "agent-shell")
+(declare-function agent-shell-chat--relabel "ext:agent-shell-chat-mode")
 (declare-function shell-maker-finish-output "ext:shell-maker")
+(defvar agent-shell-chat-mode)
 (defvar shell-maker--config)
 (defvar comint-last-prompt)
 (declare-function acp-make-session-resume-request "acp")
@@ -406,6 +408,32 @@ re-emit at the end instead."
         (when (decknix--agent-resume-prompt-buried-p prompt live-p trailing)
           (goto-char (point-max))
           (shell-maker-finish-output :config shell-maker--config :success nil)
+          ;; `shell-maker-finish-output :success nil' emits
+          ;; `(propertize "\n<shell-maker-failed-command>\n" \'invisible t)'
+          ;; immediately before the new prompt.  Its trailing newline
+          ;; sits at `1- pstart' with `invisible t', which makes
+          ;; `agent-shell-chat--label-prompts' set `keep-term' nil and
+          ;; anchor the `agent-shell-chat-me' overlay inside the
+          ;; invisible range -- where Emacs's display engine suppresses
+          ;; the ` Me ' / `❯' `before-string' while `display ""' hides
+          ;; `Pi> '.  Making that newline terminator visible lets
+          ;; `keep-term' hold and anchors the overlay on the visible
+          ;; prompt start.
+          (let ((pstart (and comint-last-prompt
+                             (marker-position (car comint-last-prompt)))))
+            (when (and pstart
+                       (> pstart (point-min))
+                       (eq (char-before pstart) ?\n)
+                       (get-text-property (1- pstart) 'invisible))
+              (let ((inhibit-read-only t))
+                (remove-text-properties (1- pstart) pstart '(invisible nil)))))
+          ;; Relabel synchronously so the ` Me ' badge and `❯' marker
+          ;; are present immediately, instead of waiting up to 3s on
+          ;; `decknix--agent-chat-relabel-pace-advice' when the buffer
+          ;; resumes in a background tab.
+          (when (and (bound-and-true-p agent-shell-chat-mode)
+                     (fboundp 'agent-shell-chat--relabel))
+            (agent-shell-chat--relabel))
           (decknix--agent-resume-focus-prompt shell-buf))))))
 
 (defun decknix--agent-resume-focus-prompt (shell-buf)

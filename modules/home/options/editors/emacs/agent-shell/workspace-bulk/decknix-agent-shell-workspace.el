@@ -6897,7 +6897,7 @@ or the session list is stale)."
                           sid 20 display-name workspace conv-key)
                        (save-window-excursion
                          (decknix--agent-session-resume
-                          sid 20 display-name workspace conv-key)))))
+                          sid 20 display-name workspace conv-key nil t)))))
         ;; Remove from previous list since it's now live.  When
         ;; the entry has a conv-key, clear ALL entries sharing
         ;; that key — auggie writes multiple on-disk snapshots

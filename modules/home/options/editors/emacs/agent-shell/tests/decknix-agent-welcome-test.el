@@ -602,5 +602,27 @@ Pi> ")
     (should (= 0 ran))
     (should (= 0.2 timed))))
 
+(ert-deftest decknix-agent-chat-upsert/advances-beg-past-invisible-newline ()
+  "An overlay anchored on `<shell-maker-failed-command>\\n' (`invisible t')
+must advance BEG to the visible prompt start so Emacs renders `before-string'."
+  (with-temp-buffer
+    (insert "  ✓ Resuming session\n\n")
+    (let ((inv-start (point)))
+      (insert (propertize "\n<shell-maker-failed-command>\n" 'invisible t))
+      (let ((prompt-start (point)))
+        (insert "Pi> ")
+        (let* ((prompt-end (point))
+               (captured-beg nil)
+               (orig (lambda (_cat _ab _ae beg _end _props)
+                       (setq captured-beg beg))))
+          ;; `beg' is `1- prompt-start' (the invisible trailing newline).
+          (decknix--agent-chat-upsert-advice
+           orig 'agent-shell-chat-me prompt-start prompt-end
+           (1- prompt-start) prompt-end
+           '((before-string . "\n\n Me \n\n  ❯ ") (display . "")))
+          (should (= prompt-start captured-beg))
+          (should-not (get-text-property captured-beg 'invisible))
+          (should (get-text-property inv-start 'invisible)))))))
+
 (provide 'decknix-agent-welcome-test)
 ;;; decknix-agent-welcome-test.el ends here

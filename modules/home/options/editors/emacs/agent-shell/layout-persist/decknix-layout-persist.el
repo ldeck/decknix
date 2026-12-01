@@ -70,7 +70,7 @@
 (declare-function decknix--sidebar-restore-previous-session "decknix-agent-shell-workspace"
                   (entry &optional focus))
 (declare-function decknix--agent-session-resume "decknix-agent-shell-main-session"
-                  (session-id history-count &optional display-name workspace conv-key search-term))
+                  (session-id history-count &optional display-name workspace conv-key search-term background))
 
 (declare-function decknix--compose-create-buffer "decknix-agent-shell-main-compose"
                   (target &optional name))
@@ -694,7 +694,7 @@ Previous list."
            ((and (fboundp 'decknix--agent-session-resume) (alist-get 'session-id entry))
             (decknix--agent-session-resume
              (alist-get 'session-id entry) 20 nil
-             (alist-get 'workspace entry) (alist-get 'conv-key entry)))))
+             (alist-get 'workspace entry) (alist-get 'conv-key entry) nil t))))
         (or (decknix-layout--live-session-buffer entry)
             (car (seq-difference (and (fboundp 'agent-shell-buffers) (agent-shell-buffers))
                                  before))))))
@@ -855,42 +855,58 @@ selected one first, and makes more as needed."
     ;; the selected tab is Agents (a board command popping to its buffer,
     ;; a session being resumed) switches tabs under us.
     (let ((agent-shell-workspace--isolation-active nil))
-      (let ((fallback (decknix-layout--fallback-buffer))
-            (mapping
-             (delq nil
-                   (mapcar (lambda (b)
-                             (let ((buf (decknix-layout--resolve-buffer (car b) (cdr b))))
-                               (if (buffer-live-p buf)
-                                   (cons (car b) (buffer-name buf))
-                                 (setq missing (1+ missing))
-                                 nil)))
-                           (plist-get layout :buffers)))))
-        (dolist (model (plist-get layout :frames))
-          (let ((frame (or (pop frames)
-                           (make-frame (decknix-layout--params-on-screen
-                                        (plist-get model :params)
-                                        (decknix-layout--workareas))))))
-            (decknix-layout--restore-frame frame model mapping (buffer-name fallback))
-            (when (plist-get model :selected) (setq selected frame)))))
-      (when sessions
-        (dolist (buf (buffer-list))
-          (when (and (buffer-live-p buf)
-                     (buffer-local-value 'decknix-layout--placeholder-entry buf)
-                     (not (buffer-local-value 'decknix-layout--placeholder-target buf))
-                     (let ((name (alist-get 'name (buffer-local-value
-                                                   'decknix-layout--placeholder-entry buf))))
-                       (or (condition-case err
-                               (decknix-layout--resume-placeholder buf)
-                             (error (push (cons name (error-message-string err)) failed)
-                                    (message "decknix: resume failed: %s"
-                                             (error-message-string err))
-                                    nil))
-                           (progn
-                             (unless (assoc name failed)
-                               (push (cons name "no session to resume (RET on its placeholder retries)")
-                                     failed))
-                             nil))))
-            (setq resumed (1+ resumed)))))
+      (let* ((fallback (decknix-layout--fallback-buffer))
+             (resolved
+              (delq nil
+                    (mapcar (lambda (b)
+                              (let ((buf (decknix-layout--resolve-buffer (car b) (cdr b))))
+                                (if (buffer-live-p buf)
+                                    (cons (car b) buf)
+                                  (setq missing (1+ missing))
+                                  nil)))
+                            (plist-get layout :buffers)))))
+        ;; Resume placeholders BEFORE building the tabs so every tab
+        ;; (including background tabs like Agents when another tab was
+        ;; active at save time) receives the live session buffer directly
+        ;; in `window-state-put' rather than holding a placeholder in its
+        ;; inactive `tab-bar' window configuration.
+        (when sessions
+          (dolist (buf (buffer-list))
+            (when (and (buffer-live-p buf)
+                       (buffer-local-value 'decknix-layout--placeholder-entry buf)
+                       (not (buffer-local-value 'decknix-layout--placeholder-target buf))
+                       (let ((name (alist-get 'name (buffer-local-value
+                                                     'decknix-layout--placeholder-entry buf))))
+                         (or (condition-case err
+                                 (decknix-layout--resume-placeholder buf)
+                               (error (push (cons name (error-message-string err)) failed)
+                                      (message "decknix: resume failed: %s"
+                                               (error-message-string err))
+                                      nil))
+                             (progn
+                               (unless (assoc name failed)
+                                 (push (cons name "no session to resume (RET on its placeholder retries)")
+                                       failed))
+                               nil))))
+              (setq resumed (1+ resumed)))))
+        (let ((mapping
+               (delq nil
+                     (mapcar (lambda (pair)
+                               (let* ((buf (cdr pair))
+                                      (target (and (buffer-live-p buf)
+                                                   (buffer-local-value
+                                                    'decknix-layout--placeholder-target buf)))
+                                      (effective (if (buffer-live-p target) target buf)))
+                                 (when (buffer-live-p effective)
+                                   (cons (car pair) (buffer-name effective)))))
+                             resolved))))
+          (dolist (model (plist-get layout :frames))
+            (let ((frame (or (pop frames)
+                             (make-frame (decknix-layout--params-on-screen
+                                          (plist-get model :params)
+                                          (decknix-layout--workareas))))))
+              (decknix-layout--restore-frame frame model mapping (buffer-name fallback))
+              (when (plist-get model :selected) (setq selected frame))))))
       ;; A sidebar shown only in a background tab was created as a plain
       ;; buffer; give it its mode and content now, not when that tab is
       ;; next selected.

@@ -463,5 +463,32 @@ our own prepopulation has not written yet."
         (funcall on-success 'response))
       (should-not (memq 'session-restored events)))))
 
+(defvar agent-shell-chat-mode)
+
+(ert-deftest decknix-resume-ensure-live-prompt--clears-invisible-newline-and-relabels ()
+  "`shell-maker-finish-output :success nil' emits an invisible
+`<shell-maker-failed-command>\\n' before `Pi> '; its trailing newline must
+be made visible and `agent-shell-chat--relabel' called synchronously."
+  (with-temp-buffer
+    (insert "  ✓ Resuming session\n\n")
+    (let ((relabeled 0)
+          (agent-shell-chat-mode t)
+          (comint-last-prompt nil)
+          (shell-maker--config nil))
+      (cl-letf (((symbol-function 'shell-maker-finish-output)
+                 (lambda (&rest _)
+                   (insert (propertize "\n<shell-maker-failed-command>\n"
+                                       'invisible t))
+                   (let ((beg (point-marker)))
+                     (insert "Pi> ")
+                     (setq comint-last-prompt (cons beg (point-marker))))))
+                ((symbol-function 'agent-shell-chat--relabel)
+                 (lambda () (cl-incf relabeled))))
+        (decknix--agent-resume-ensure-live-prompt (current-buffer))
+        (let ((pstart (marker-position (car comint-last-prompt))))
+          (should (eq ?\n (char-before pstart)))
+          (should-not (get-text-property (1- pstart) 'invisible))
+          (should (= 1 relabeled)))))))
+
 (provide 'decknix-agent-resume-native-test)
 ;;; decknix-agent-resume-native-test.el ends here

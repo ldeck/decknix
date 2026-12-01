@@ -134,7 +134,9 @@ supplied by the caller so the pure layer stays free of the clock."
               :overlay-count (length overlays)
               :overlay-beg (and last (overlay-start last))
               :overlay-end (and last (overlay-end last))
-              :marker-p (and (stringp before)
+              :marker-p (and last
+                             (not (get-text-property (overlay-start last) 'invisible))
+                             (stringp before)
                              (string-match-p
                               (regexp-quote decknix--agent-prompt-probe-marker)
                               before)
