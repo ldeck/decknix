@@ -347,6 +347,7 @@ PR those filters exist to hide."
 (defvar decknix--hub-kargo-stages)
 (defvar decknix--hub-deploys)
 (defvar decknix--hub-token-quotas)
+(defvar decknix--hub-meta)
 (defvar decknix--agent-provider-id)
 
 (declare-function decknix--sidebar-render-subagents
@@ -2427,20 +2428,40 @@ branch is gone from origin\', whose remedy is a bulk prune."
           (setq line-num (1+ line-num))))))
   line-num)
 
+(defun decknix--layout-failing-hub-adapters (meta)
+  "Return failing `(NAME . ERROR)' pairs from `meta.json' alist META (#153).
+Pure.  Only adapters with `ok' nil/false and a non-empty `last_error' are
+returned so healthy monitors add no sidebar rows."
+  (let ((out nil))
+    (dolist (a (alist-get 'adapters meta))
+      (let ((ok (alist-get 'ok a))
+            (name (alist-get 'name a))
+            (err (alist-get 'last_error a)))
+        (when (and (or (null ok) (eq ok :false))
+                   (stringp name)
+                   (stringp err)
+                   (not (string-empty-p (string-trim err))))
+          (push (cons name (string-trim err)) out))))
+    (nreverse out)))
+
 (defun decknix--layout-render-tokens (line-num width)
-  "Render the Tokens section: remaining quota per model account.
+  "Render the Tokens section: model quotas and any failing hub monitors.
 Returns LINE-NUM.  Reads what the hub daemon last wrote, so painting it
 costs no network; an absent file renders nothing rather than a guess."
   (let ((accounts (and (boundp 'decknix--hub-token-quotas)
-                       (alist-get 'accounts decknix--hub-token-quotas))))
-    (when accounts
+                       (alist-get 'accounts decknix--hub-token-quotas)))
+        (failing (and (boundp 'decknix--hub-meta)
+                      (decknix--layout-failing-hub-adapters decknix--hub-meta))))
+    (when (or accounts failing)
       (insert "\n")
       (setq line-num (1+ line-num))
       (let* ((now (current-time))
              (heading (decknix--layout-quota-heading
                        (alist-get 'updated decknix--hub-token-quotas) now)))
         (decknix--sidebar-render-section-header
-         (if (cdr heading) (propertize (car heading) 'face 'warning) (car heading))
+         (if (or (cdr heading) failing)
+             (propertize (car heading) 'face 'warning)
+           (car heading))
          'tokens)
         (setq line-num (1+ line-num)))
       (let ((now (current-time)))
@@ -2463,7 +2484,13 @@ costs no network; an absent file renders nothing rather than a guess."
                   (setq line-num (1+ line-num)))
               (dolist (line lines)
                 (insert (propertize line 'decknix-layout-quota account) "\n")
-                (setq line-num (1+ line-num)))))))))
+                (setq line-num (1+ line-num)))))))
+      (dolist (pair failing)
+        (let ((line (truncate-string-to-width
+                     (format "    ✗ %-10s %s" (car pair) (cdr pair))
+                     (max 24 (or width 48)) nil nil "…")))
+          (insert (propertize line 'face 'error 'help-echo (cdr pair)) "\n")
+          (setq line-num (1+ line-num))))))
   line-num)
 
 ;; --- legend -------------------------------------------------------------

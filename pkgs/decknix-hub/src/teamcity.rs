@@ -340,6 +340,22 @@ pub fn load_wip_branch_map(dir: &Path) -> HashMap<String, (String, u64)> {
 const TC_BUILD_FIELDS: &str = "build(id,buildTypeId,number,status,state,\
 branchName,defaultBranch,percentageComplete,webUrl,startDate,finishDate)";
 
+pub fn classify_tc_response(status: u16, content_type: &str, body: &str) -> Result<Vec<TcBuild>, String> {
+    if status == 401
+        || status == 403
+        || (status == 502 && body.contains("No valid authentication token"))
+        || ((200..300).contains(&status) && content_type.to_ascii_lowercase().contains("text/html"))
+    {
+        return Err(format!("TC IAP/auth expired (HTTP {status}): sign in to iap-proxy"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("TC API {status}"));
+    }
+    let data: TcBuildsResponse = serde_json::from_str(body)
+        .map_err(|e| format!("TC parse: {e}"))?;
+    Ok(data.build.unwrap_or_default())
+}
+
 async fn fetch_tc_builds(client: &Client, url: &str) -> Result<Vec<TcBuild>, String> {
     let url_with_fields = if url.contains("fields=") {
         url.to_string()
@@ -349,12 +365,15 @@ async fn fetch_tc_builds(client: &Client, url: &str) -> Result<Vec<TcBuild>, Str
     };
     let resp = client.get(&url_with_fields).header("Accept", "application/json").send().await
         .map_err(|e| format!("TC HTTP: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("TC API {}", resp.status()));
-    }
-    let data: TcBuildsResponse = resp.json().await
-        .map_err(|e| format!("TC parse: {e}"))?;
-    Ok(data.build.unwrap_or_default())
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = resp.text().await.map_err(|e| format!("TC read: {e}"))?;
+    classify_tc_response(status, &content_type, &body)
 }
 
 // ---------------------------------------------------------------------------
@@ -400,17 +419,16 @@ pub async fn poll_teamcity_builds(
     let branch_map = load_wip_branch_map(hub_dir);
     let mut all_builds: Vec<TeamCityBuild> = Vec::new();
 
-    // 1. Running builds
+    // 1. Running builds (propagate auth/HTTP failures so an expired IAP token
+    // never overwrites teamcity-builds.json with an empty list; #153).
     let running_url = format!(
         "{}/app/rest/builds?locator=running:true,personal:false,count:50",
         base
     );
-    if let Ok(builds) = fetch_tc_builds(&client, &running_url).await {
-        for b in &builds {
-            let bt_id = b.build_type_id.as_deref().unwrap_or("");
-            let bt_name = get_build_type_name(&client, base, bt_id).await;
-            all_builds.push(tc_build_to_model(b, bt_name, base, &branch_map));
-        }
+    for b in &fetch_tc_builds(&client, &running_url).await? {
+        let bt_id = b.build_type_id.as_deref().unwrap_or("");
+        let bt_name = get_build_type_name(&client, base, bt_id).await;
+        all_builds.push(tc_build_to_model(b, bt_name, base, &branch_map));
     }
 
     // 2. Recent finished builds for WIP branches
@@ -440,15 +458,13 @@ pub async fn poll_teamcity_builds(
         "{}/app/rest/builds?locator=branch:default:any,defaultFilter:true,state:finished,personal:false,count:5",
         base
     );
-    if let Ok(builds) = fetch_tc_builds(&client, &default_url).await {
-        for b in &builds {
-            if all_builds.iter().any(|existing| existing.id == b.id) {
-                continue;
-            }
-            let bt_id = b.build_type_id.as_deref().unwrap_or("");
-            let bt_name = get_build_type_name(&client, base, bt_id).await;
-            all_builds.push(tc_build_to_model(b, bt_name, base, &branch_map));
+    for b in &fetch_tc_builds(&client, &default_url).await? {
+        if all_builds.iter().any(|existing| existing.id == b.id) {
+            continue;
         }
+        let bt_id = b.build_type_id.as_deref().unwrap_or("");
+        let bt_name = get_build_type_name(&client, base, bt_id).await;
+        all_builds.push(tc_build_to_model(b, bt_name, base, &branch_map));
     }
 
     Ok(TeamCityBuildsFile {
@@ -926,5 +942,19 @@ mod settle_tests {
         let f: TeamCityDeploysFile = serde_json::from_str(
             r#"{"updated": "2026-11-24T03:00:00Z", "repos": [{"repo": "o/a", "tc_project": "P", "branches": []}]}"#).unwrap();
         assert!(!f.repos[0].stale && f.errors.is_empty());
+    }
+
+    #[test]
+    fn classify_tc_response_flags_iap_auth_expiry_and_html_redirects() {
+        assert!(classify_tc_response(401, "text/plain", "Unauthorized")
+            .unwrap_err()
+            .contains("TC IAP/auth expired"));
+        assert!(classify_tc_response(502, "text/plain", "No valid authentication token")
+            .unwrap_err()
+            .contains("TC IAP/auth expired"));
+        assert!(classify_tc_response(200, "text/html; charset=utf-8", "<html>Sign in</html>")
+            .unwrap_err()
+            .contains("TC IAP/auth expired"));
+        assert!(classify_tc_response(200, "application/json", r#"{"build":[]}"#).is_ok());
     }
 }

@@ -426,6 +426,54 @@ fn antigravity_account(data_dir: &Path) -> Option<Account> {
     })
 }
 
+/// Classify a `gcloud auth print-access-token` outcome (#153).
+///
+/// Returns `Some(Account)` with an explicit `error` when gcloud reports an
+/// expired or missing sign-in (`Reauthentication`, `invalid_grant`,
+/// `UNAUTHENTICATED`, `not logged in`), and `None` when healthy or when the
+/// failure is a transient network error (so offline flaps do not masquerade as
+/// credential expiry).
+pub fn classify_gcloud_auth(exit_ok: bool, stdout: &str, stderr: &str) -> Option<Account> {
+    if exit_ok && !stdout.trim().is_empty() {
+        return None;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    let is_auth = lower.contains("reauthentication")
+        || lower.contains("invalid_grant")
+        || lower.contains("unauthenticated")
+        || lower.contains("not logged in")
+        || lower.contains("do not currently have an active account")
+        || lower.contains("401");
+    if !is_auth {
+        return None;
+    }
+    Some(Account {
+        provider: "gcp".into(),
+        label: "gcloud".into(),
+        error: Some("token expired: run `gcloud auth login`".into()),
+        ..Default::default()
+    })
+}
+
+async fn gcloud_account(gcloud_dir: &Path) -> Option<Account> {
+    if !gcloud_dir.is_dir() {
+        return None;
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new("gcloud")
+            .args(["auth", "print-access-token"])
+            .stdin( std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    classify_gcloud_auth(out.status.success(), &stdout, &stderr)
+}
+
 fn walk_jsonl(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     let Ok(entries) = std::fs::read_dir(dir) else { return out };
@@ -468,6 +516,9 @@ pub async fn poll_quotas(config: &QuotaConfig) -> Result<QuotasFile, String> {
     }
     if let Some(a) = antigravity_account(&home().join(".gemini/antigravity-cli")) {
         accounts.push(a);
+    }
+    if let Some(g) = gcloud_account(&home().join(".config/gcloud")).await {
+        accounts.push(g);
     }
     Ok(QuotasFile { updated: Utc::now(), accounts })
 }
@@ -638,5 +689,19 @@ mod tests {
         assert_eq!(acct.label, "antigravity");
         assert_eq!(acct.note.as_deref(), Some("no usage API"));
         assert!(acct.windows.is_empty() && !acct.limit_reached);
+    }
+
+    #[test]
+    fn gcloud_auth_expiry_surfaces_error_while_healthy_or_network_is_quiet() {
+        assert!(classify_gcloud_auth(true, "ya29.tok\n", "").is_none());
+        assert!(classify_gcloud_auth(false, "", "Network is unreachable").is_none());
+        let expired = classify_gcloud_auth(
+            false,
+            "",
+            "ERROR: (gcloud.auth.print-access-token) There was a problem refreshing your current auth tokens: Reauthentication required.",
+        )
+        .expect("expired gcloud auth must surface");
+        assert_eq!(expired.label, "gcloud");
+        assert!(expired.error.unwrap().contains("gcloud auth login"));
     }
 }

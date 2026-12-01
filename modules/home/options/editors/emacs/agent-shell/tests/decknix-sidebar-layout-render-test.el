@@ -1316,5 +1316,19 @@ hides one silently; Reviews and WIP list only the board's sessions."
                             (overlay-start decknix--layout-active-group-overlay)
                             (overlay-end decknix--layout-active-group-overlay))))))))))
 
+(ert-deftest decknix-layout-render--failing-hub-adapters-extracts-only-broken-monitors ()
+  (let ((meta '((adapters . (((name . "jira-tasks")
+                              (ok . nil)
+                              (last_error . "Jira auth expired/invalid (HTTP 401)"))
+                             ((name . "teamcity-builds")
+                              (ok . t)
+                              (last_error . nil))
+                             ((name . "kargo-stages")
+                              (ok . :false)
+                              (last_error . "kargo login expired")))))))
+    (should (equal '(("jira-tasks" . "Jira auth expired/invalid (HTTP 401)")
+                     ("kargo-stages" . "kargo login expired"))
+                   (decknix--layout-failing-hub-adapters meta)))))
+
 (provide 'decknix-sidebar-layout-render-test)
 ;;; decknix-sidebar-layout-render-test.el ends here

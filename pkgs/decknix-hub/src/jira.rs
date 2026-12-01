@@ -506,10 +506,56 @@ fn issuelink_to_link(link: JiraIssueLink, base: &str) -> Option<JiraLink> {
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct JiraMyselfResponse {
+    #[serde(rename = "accountId", default)]
+    account_id: String,
+}
+
+/// Classify a `/rest/api/3/myself` HTTP status and response body (#153).
+///
+/// Jira Cloud's `/rest/api/3/search/jql` treats an expired or revoked Basic
+/// auth token as an anonymous user and returns `200 OK` with `{"issues":[]}`,
+/// which looks identical to having zero assigned issues.  Checking `/myself`
+/// distinguishes a genuinely empty queue from a dead token.
+pub fn check_jira_myself_response(status: u16, body: &str, secret_name: &str, org: &str) -> Result<(), String> {
+    if status == 401 || status == 403 {
+        let hint = if secret_name.is_empty() {
+            "update Jira API token".to_string()
+        } else {
+            format!("run `decknix secrets set {secret_name} --org {org}`")
+        };
+        return Err(format!("Jira auth expired/invalid (HTTP {status} on /rest/api/3/myself): {hint}"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Jira /rest/api/3/myself HTTP {status}: {}", &body[..body.len().min(200)]));
+    }
+    let parsed: JiraMyselfResponse = serde_json::from_str(body)
+        .map_err(|e| format!("Jira /rest/api/3/myself parse error: {e}"))?;
+    if parsed.account_id.trim().is_empty() {
+        return Err("Jira auth invalid: /rest/api/3/myself returned no accountId".into());
+    }
+    Ok(())
+}
+
+async fn verify_jira_auth(client: &reqwest::Client, config: &JiraConfig, token: &str) -> Result<(), String> {
+    let url = format!("{}/rest/api/3/myself", config.base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .basic_auth(&config.email, Some(token))
+        .send()
+        .await
+        .map_err(|e| format!("Jira HTTP error: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    check_jira_myself_response(status, &body, &config.api_token_secret, &config.secrets_org)
+}
+
 /// Fetch assigned Jira tasks, and unassigned ones to pick up.
 pub async fn poll_jira_tasks(config: &JiraConfig) -> Result<JiraTasksFile, String> {
     let token = read_api_token(config)?;
     let client = crate::http_client();
+    verify_jira_auth(&client, config, &token).await?;
     let settings_path = config.settings_file.clone().map(PathBuf::from).unwrap_or_else(|| {
         dirs::home_dir().unwrap_or_default().join(".config/decknix/settings.toml")
     });
@@ -904,5 +950,15 @@ mod tests {
         assert_eq!(read_api_token(&cfg).unwrap(), "from-file");
         let none = JiraConfig { api_token_file: String::new(), ..cfg };
         assert!(read_api_token(&none).unwrap_err().contains("decknix secrets set jira-token"));
+    }
+
+    #[test]
+    fn myself_check_rejects_expired_or_anonymous_auth() {
+        assert!(check_jira_myself_response(200, r#"{"accountId":"5f00"}"#, "jira-token", "acme").is_ok());
+        let err401 = check_jira_myself_response(401, "Unauthorized", "jira-token", "acme").unwrap_err();
+        assert!(err401.contains("Jira auth expired/invalid"));
+        assert!(err401.contains("decknix secrets set jira-token --org acme"));
+        let err_empty = check_jira_myself_response(200, r#"{"displayName":"Anon"}"#, "jira-token", "acme").unwrap_err();
+        assert!(err_empty.contains("no accountId"));
     }
 }
