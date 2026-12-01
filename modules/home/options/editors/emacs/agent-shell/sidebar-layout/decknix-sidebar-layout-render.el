@@ -806,6 +806,44 @@ can send the reply named."
               "\n")
       (1+ line-num))))
 
+(defcustom decknix-sidebar-reviews-board-limit 3
+  "Max Needs-You review rows shown in the sidebar when `*Review Board*' is open."
+  :type '(choice (const :tag "All" nil) integer)
+  :group 'decknix)
+
+(defcustom decknix-sidebar-reviews-compact-limit 5
+  "Max Needs-You review rows shown in the compact sidebar Reviews section."
+  :type '(choice (const :tag "All" nil) integer)
+  :group 'decknix)
+
+(defun decknix--layout-compact-review-row (session repo width raw-keys)
+  "Return a compact 1-line priority review row for SESSION under REPO."
+  (let* ((state (nth 3 session))
+         (buf (decknix--layout-session-buffer session))
+         (gone (decknix--layout-session-pr-gone-p session raw-keys))
+         (right (concat (decknix--layout-session-status session)
+                        (if gone " · PR gone" "")))
+         (left (format "  %s " (decknix--layout-state-glyph state)))
+         (full (decknix--layout-short-name (nth 0 session)))
+         (short (if repo (decknix--layout-review-display-name full repo) full))
+         (name (if (and repo (string-prefix-p "#" short))
+                   (concat repo " " short)
+                 (if repo (concat repo " · " short) full)))
+         (ask (and buf (decknix-layout-session-ask buf state)))
+         (hint (and buf (decknix-layout-session-reply-hint buf)))
+         (row (decknix--layout-fit-row left name right width)))
+    (propertize row
+                'face (if gone 'font-lock-comment-face
+                        (decknix--layout-state-face state))
+                'decknix-layout-session session
+                'decknix-layout-buffer (nth 0 session)
+                'agent-shell-workspace-buffer buf
+                'decknix-layout-repo repo
+                'help-echo (concat full
+                                   (if ask (concat "\n" ask) "")
+                                   (if hint (concat " (reply " hint ")") "")
+                                   "\nRET go to it · j next · i inspect · y/1-9 answer"))))
+
 (defun decknix--layout-render-attention-session (line-num width session raw-keys
                                                          &optional indent repo)
   "Insert SESSION's attention row and its question.  Returns LINE-NUM.
@@ -1002,89 +1040,125 @@ you must never be hidden by a judgement about its PR."
          (format "Reviews (%d)" total))
        'reviews)
       (setq line-num (1+ line-num))
-      (dolist (group groups)
-        (let* ((repo (plist-get group :repo))
-               (glabel (decknix--layout-group-label group width))
-               (gface (decknix--layout-group-face group)))
-          (if (and decknix-sidebar-compact-team-lanes
-                   (eq gface 'decknix-attention-face))
-              (let ((s (propertize glabel
-                                   'decknix-layout-repo repo
-                                   'decknix-layout-group group)))
-                (when (string-match "\\` *\\([^ ]+\\)" s)
-                  (put-text-property (match-beginning 1) (match-end 1) 'face 'decknix-attention-face s))
-                (insert s "\n"))
-            (insert (propertize glabel
-                                'face gface
-                                'decknix-layout-repo repo
-                                'decknix-layout-group group)
-                    "\n"))
-          (setq line-num (1+ line-num))
-          (dolist (session (cdr (assoc repo placed)))
-            (setq line-num (decknix--layout-render-attention-session
-                            line-num width session raw-keys "    " repo)))
-          (when (decknix--layout-expanded-p repo)
-            (dolist (pr (plist-get group :prs))
-              (insert (propertize (decknix--layout-pr-label pr width)
-                                  'face (cond ((decknix--layout-attention-p
-                                                (plist-get pr :state))
-                                               'decknix-attention-face)
-                                              ((eq 'updated (decknix--layout-review-phase pr))
-                                               (alist-get 'updated decknix-sidebar-layout-group-faces))
-                                              (t 'font-lock-comment-face))
-                                  'decknix-layout-pr pr
-                                  'help-echo "RET its session (or a choice) · M-RET open the PR"
-                                  'decknix-hub-type 'request
-                                  'decknix-hub-repo (alist-get 'repo (plist-get pr :item))
-                                  'decknix-hub-number (plist-get pr :number)
-                                  'decknix-hub-url (alist-get 'url (plist-get pr :item)))
+      (if (and decknix-sidebar-compact-team-lanes
+               decknix-sidebar-layout-reviews-attention-only
+               (not (decknix--layout-expanded-p "reviews-held")))
+          (let* ((pairs (mapcan (lambda (cell)
+                                  (mapcar (lambda (s) (cons (car cell) s)) (cdr cell)))
+                                placed))
+                 (cap (if (get-buffer "*Review Board*")
+                          decknix-sidebar-reviews-board-limit
+                        decknix-sidebar-reviews-compact-limit))
+                 (shown (if cap (seq-take pairs cap) pairs))
+                 (more-asking (- (length pairs) (length shown)))
+                 (doing (apply #'+ (mapcar (lambda (g) (or (plist-get g :doing) 0)) all-groups)))
+                 (stale (apply #'+ (mapcar (lambda (g) (or (plist-get g :updated) 0)) all-groups)))
+                 (queued (apply #'+ (mapcar (lambda (g) (or (plist-get g :uncovered) 0)) all-groups)))
+                 (parts (delq nil
+                              (list (and (> more-asking 0)
+                                         (propertize (format "+%d need you" more-asking)
+                                                     'face 'decknix-attention-face))
+                                    (and (> doing 0) (format "%d in progress" doing))
+                                    (and (> stale 0) (format "%d stale" stale))
+                                    (and (> queued 0) (format "%d queued" queued))))))
+            (dolist (pair shown)
+              (let ((repo (car pair))
+                    (session (cdr pair)))
+                (insert (decknix--layout-compact-review-row session repo width raw-keys) "\n")
+                (setq line-num (1+ line-num))
+                (when (decknix--layout-expanded-p repo)
+                  (setq line-num (decknix--layout-render-ask line-num width session)))))
+            (when parts
+              (insert (propertize (concat " ▸  " (string-join parts " · "))
+                                  'face 'font-lock-comment-face
+                                  'decknix-layout-held (max 1 held)
+                                  'decknix-layout-expand-key "reviews-held"
+                                  'help-echo "RET or TAB to show all review repos and questions")
                       "\n")
-              (setq line-num (1+ line-num))
-              ;; A review session is normally implied by its PR row, so
-              ;; listing it as well would double every review.  MORE than one
-              ;; session on a PR is the exception worth naming: 16 PRs have
-              ;; two agents on them, which is invisible from a single row and
-              ;; is the thing to act on.
-              (let ((covering (decknix--layout-pr-sessions
-                               sessions (plist-get pr :key))))
-                ;; One covering session: the PR row IS that session, so its
-                ;; sub-agents belong directly under it.
-                (when (= (length covering) 1)
-                  (setq line-num (decknix--layout-render-subagents
-                                  line-num (nth 0 (car covering)) width)))
-                (when (> (length covering) 1)
-                  (dolist (cs covering)
-                    (insert (propertize
-                             (format "      %s %s"
-                                     (decknix--layout-state-glyph (nth 3 cs))
-                                     (decknix--layout-short-name (nth 0 cs)))
-                             'face 'error
-                             'decknix-layout-session cs
-                             'decknix-layout-buffer (nth 0 cs)
-                             'agent-shell-workspace-buffer
-                             (decknix--layout-session-buffer cs))
-                            "\n")
-                    (setq line-num (1+ line-num))
+              (setq line-num (1+ line-num))))
+        (dolist (group groups)
+          (let* ((repo (plist-get group :repo))
+                 (glabel (decknix--layout-group-label group width))
+                 (gface (decknix--layout-group-face group)))
+            (if (and decknix-sidebar-compact-team-lanes
+                     (eq gface 'decknix-attention-face))
+                (let ((s (propertize glabel
+                                     'decknix-layout-repo repo
+                                     'decknix-layout-group group)))
+                  (when (string-match "\\` *\\([^ ]+\\)" s)
+                    (put-text-property (match-beginning 1) (match-end 1) 'face 'decknix-attention-face s))
+                  (insert s "\n"))
+              (insert (propertize glabel
+                                  'face gface
+                                  'decknix-layout-repo repo
+                                  'decknix-layout-group group)
+                      "\n"))
+            (setq line-num (1+ line-num))
+            (dolist (session (cdr (assoc repo placed)))
+              (setq line-num (decknix--layout-render-attention-session
+                              line-num width session raw-keys "    " repo)))
+            (when (decknix--layout-expanded-p repo)
+              (dolist (pr (plist-get group :prs))
+                (insert (propertize (decknix--layout-pr-label pr width)
+                                    'face (cond ((decknix--layout-attention-p
+                                                  (plist-get pr :state))
+                                                 'decknix-attention-face)
+                                                ((eq 'updated (decknix--layout-review-phase pr))
+                                                 (alist-get 'updated decknix-sidebar-layout-group-faces))
+                                                (t 'font-lock-comment-face))
+                                    'decknix-layout-pr pr
+                                    'help-echo "RET its session (or a choice) · M-RET open the PR"
+                                    'decknix-hub-type 'request
+                                    'decknix-hub-repo (alist-get 'repo (plist-get pr :item))
+                                    'decknix-hub-number (plist-get pr :number)
+                                    'decknix-hub-url (alist-get 'url (plist-get pr :item)))
+                        "\n")
+                (setq line-num (1+ line-num))
+                ;; A review session is normally implied by its PR row, so
+                ;; listing it as well would double every review.  MORE than one
+                ;; session on a PR is the exception worth naming: 16 PRs have
+                ;; two agents on them, which is invisible from a single row and
+                ;; is the thing to act on.
+                (let ((covering (decknix--layout-pr-sessions
+                                 sessions (plist-get pr :key))))
+                  ;; One covering session: the PR row IS that session, so its
+                  ;; sub-agents belong directly under it.
+                  (when (= (length covering) 1)
                     (setq line-num (decknix--layout-render-subagents
-                                    line-num (nth 0 cs) width)))))))))
-      (when (> held 0)
-        (let* ((doing (apply #'+ (mapcar (lambda (g) (or (plist-get g :doing) 0)) held-groups)))
-               (stale (apply #'+ (mapcar (lambda (g) (or (plist-get g :updated) 0)) held-groups)))
-               (queued (apply #'+ (mapcar (lambda (g) (or (plist-get g :uncovered) 0)) held-groups)))
-               (parts (delq nil
-                            (list (and (> doing 0) (format "%d in progress" doing))
-                                  (and (> stale 0) (format "%d stale" stale))
-                                  (and (> queued 0) (format "%d queued" queued)))))
-               (summary (if (and decknix-sidebar-compact-team-lanes parts)
-                            (format " ▸  %s" (string-join parts " · "))
-                          (format " ·  %d more in flight, nothing waiting" held))))
-          (insert (propertize summary
-                              'face 'font-lock-comment-face
-                              'decknix-layout-held held
-                              'decknix-layout-expand-key "reviews-held"
-                              'help-echo "RET or TAB to show all review repos")
-                  "\n")
-          (setq line-num (1+ line-num))))
+                                    line-num (nth 0 (car covering)) width)))
+                  (when (> (length covering) 1)
+                    (dolist (cs covering)
+                      (insert (propertize
+                               (format "      %s %s"
+                                       (decknix--layout-state-glyph (nth 3 cs))
+                                       (decknix--layout-short-name (nth 0 cs)))
+                               'face 'error
+                               'decknix-layout-session cs
+                               'decknix-layout-buffer (nth 0 cs)
+                               'agent-shell-workspace-buffer
+                               (decknix--layout-session-buffer cs))
+                              "\n")
+                      (setq line-num (1+ line-num))
+                      (setq line-num (decknix--layout-render-subagents
+                                      line-num (nth 0 cs) width)))))))))
+        (when (> held 0)
+          (let* ((doing (apply #'+ (mapcar (lambda (g) (or (plist-get g :doing) 0)) held-groups)))
+                 (stale (apply #'+ (mapcar (lambda (g) (or (plist-get g :updated) 0)) held-groups)))
+                 (queued (apply #'+ (mapcar (lambda (g) (or (plist-get g :uncovered) 0)) held-groups)))
+                 (parts (delq nil
+                              (list (and (> doing 0) (format "%d in progress" doing))
+                                    (and (> stale 0) (format "%d stale" stale))
+                                    (and (> queued 0) (format "%d queued" queued)))))
+                 (summary (if (and decknix-sidebar-compact-team-lanes parts)
+                              (format " ▸  %s" (string-join parts " · "))
+                            (format " ·  %d more in flight, nothing waiting" held))))
+            (insert (propertize summary
+                                'face 'font-lock-comment-face
+                                'decknix-layout-held held
+                                'decknix-layout-expand-key "reviews-held"
+                                'help-echo "RET or TAB to show all review repos")
+                    "\n")
+            (setq line-num (1+ line-num)))))
       (when dups
         (insert (propertize (format " ⚠  %d PRs have 2+ sessions" (length dups))
                             'face 'error
@@ -1808,10 +1882,15 @@ Both are replaced, never mutated, when their data changes."
 
 What deploys want of you, in one place: failed stages, stages waiting for
 you to promote them, approved PRs no session was told to merge, tickets to
-close.  Hidden when there are none.  RET
-or TAB on a group lists its PRs; RET on a ticket offers its actions."
-  (when groups
-    (let ((key "ship-queue"))
+close.  When `decknix-sidebar-compact-team-lanes' is enabled, `:kind \\='close'
+items are omitted here and shown as `✓prd' badges on their rows in `Tasks'.
+Hidden when there are none.  RET or TAB on a group lists its PRs; RET on a
+ticket offers its actions."
+  (let ((groups (if decknix-sidebar-compact-team-lanes
+                    (seq-remove (lambda (g) (eq (plist-get g :kind) 'close)) groups)
+                  groups)))
+    (when groups
+      (let ((key "ship-queue"))
       (insert (decknix--layout-wip-group-header "ship queue" (length groups) key " "
                                                 'font-lock-comment-face)
               "\n")
@@ -1862,7 +1941,7 @@ or TAB on a group lists its PRs; RET on a ticket offers its actions."
             (setq line-num (1+ line-num))
             (when (and open (not close))
               (dolist (pr (plist-get g :prs))
-                (setq line-num (decknix--layout-render-pr line-num width pr nil t)))))))))
+                (setq line-num (decknix--layout-render-pr line-num width pr nil t))))))))))
   line-num)
 
 (defun decknix--layout-render-wip (line-num width)

@@ -102,15 +102,52 @@ add their titles and branches."
           ((equal cat "indeterminate") 'doing)
           (t 'todo))))
 
-(defun decknix--tasks-jira-row (item group sessions-by-key)
+(defun decknix--tasks-pr-badges (tree ship-groups)
+  "Return a hash of Jira KEY -> `(BADGE . FACE)' from WIP TREE and SHIP-GROUPS."
+  (let ((tbl (make-hash-table :test 'equal)))
+    (dolist (g ship-groups)
+      (when (eq (plist-get g :kind) 'close)
+        (let ((lbl (or (plist-get g :label) "")))
+          (when (string-prefix-p "close " lbl)
+            (puthash (upcase (string-trim (substring lbl (length "close "))))
+                     (cons "✓prd" 'success)
+                     tbl)))))
+    (when (and tree (fboundp 'decknix--layout-tree-prs))
+      (dolist (p (decknix--layout-tree-prs tree))
+        (let* ((keys (decknix--tasks-keys-in
+                      (list (alist-get 'title (plist-get p :pr))
+                            (plist-get p :branch))))
+               (ship (plist-get p :ship))
+               (stage (and ship (fboundp 'decknix-ship-label)
+                           (ignore-errors
+                             (string-trim
+                              (substring-no-properties (decknix-ship-label ship))))))
+               (num (plist-get p :number))
+               (badge (cond ((and stage (not (string-empty-p stage))) stage)
+                            (num (format "#%s" num))
+                            (t nil)))
+               (bface (cond ((and stage (string-match-p "✓" stage)) 'success)
+                            ((and stage (string-match-p "⇢" stage)) '(:foreground "#7dcfff"))
+                            (t 'font-lock-comment-face))))
+          (when badge
+            (dolist (k keys)
+              (unless (gethash k tbl)
+                (puthash k (cons badge bface) tbl)))))))
+    tbl))
+
+(defun decknix--tasks-jira-row (item group sessions-by-key &optional badges-by-key)
   "Return the row plist for Jira ITEM in GROUP."
-  (let ((key (alist-get 'key item)))
-    (list :kind 'jira :group group :key key
-          :text (alist-get 'summary item)
-          :status (alist-get 'status item)
-          :state (decknix--tasks-jira-state item)
-          :url (alist-get 'url item)
-          :sessions (and key (gethash key sessions-by-key)))))
+  (let* ((key (alist-get 'key item))
+         (bcell (and key badges-by-key (gethash (upcase key) badges-by-key)))
+         (base (list :kind 'jira :group group :key key
+                     :text (alist-get 'summary item)
+                     :status (alist-get 'status item)
+                     :state (decknix--tasks-jira-state item)
+                     :url (alist-get 'url item)
+                     :sessions (and key (gethash key sessions-by-key)))))
+    (if bcell
+        (append base (list :badge (car bcell) :badge-face (cdr bcell)))
+      base)))
 
 (defun decknix--tasks-chore-row (chore)
   "Return the row plist for Taskwarrior CHORE."
@@ -131,21 +168,25 @@ add their titles and branches."
         :state 'todo
         :url (alist-get 'url issue)))
 
-(defun decknix--tasks-groups (jira chores issues sessions-by-key)
+(defun decknix--tasks-groups (jira chores issues sessions-by-key &optional badges-by-key)
   "Return the Tasks groups as plists (:id :label :rows), empty ones dropped.
 JIRA is the parsed jira-tasks.json, CHORES task-chores.json and ISSUES
-github-issues.json.  In progress lists issues a session works first."
-  (let* ((mine (mapcar (lambda (i) (decknix--tasks-jira-row i 'in-progress sessions-by-key))
+github-issues.json.  In progress lists issues a session works or that carry
+a PR/ship badge first."
+  (let* ((mine (mapcar (lambda (i)
+                         (decknix--tasks-jira-row i 'in-progress sessions-by-key badges-by-key))
                        (seq-filter (lambda (i) (equal (alist-get 'status_category i) "indeterminate"))
                                    (alist-get 'items jira))))
-         (mine (append (seq-filter (lambda (r) (plist-get r :sessions)) mine)
-                       (seq-remove (lambda (r) (plist-get r :sessions)) mine))))
+         (active-p (lambda (r) (or (plist-get r :sessions) (plist-get r :badge))))
+         (mine (append (seq-filter active-p mine)
+                       (seq-remove active-p mine))))
     (seq-filter
      (lambda (g) (plist-get g :rows))
      (list (list :id "in-progress" :label "In progress" :rows mine
                  :total (alist-get 'in_progress_total jira))
            (list :id "pick-up" :label "To pick up"
-                 :rows (mapcar (lambda (i) (decknix--tasks-jira-row i 'pick-up sessions-by-key))
+                 :rows (mapcar (lambda (i)
+                                 (decknix--tasks-jira-row i 'pick-up sessions-by-key badges-by-key))
                                (alist-get 'pick_up jira))
                  :total (alist-get 'pick_up_total jira))
            (list :id "chores" :label "Chores"
@@ -167,26 +208,32 @@ github-issues.json.  In progress lists issues a session works first."
          (issues (bound-and-true-p decknix--hub-github-issues))
          (sessions (decknix--layout-sessions))
          (tree (cdr decknix--layout-wip-memo))
+         (shipq (and tree (fboundp 'decknix--layout-current-ship-queue)
+                     (decknix--layout-current-ship-queue tree)))
          (skeys (decknix--tasks-session-keys sessions (plist-get tree :sessions)))
-         (inputs (list jira chores issues tree skeys)))
+         (badges (decknix--tasks-pr-badges tree shipq))
+         (inputs (list jira chores issues tree skeys badges)))
     (if (and decknix--tasks-memo
              (eq jira (nth 0 (car decknix--tasks-memo)))
              (eq chores (nth 1 (car decknix--tasks-memo)))
              (eq issues (nth 2 (car decknix--tasks-memo)))
              (eq tree (nth 3 (car decknix--tasks-memo)))
-             (equal skeys (nth 4 (car decknix--tasks-memo))))
+             (equal skeys (nth 4 (car decknix--tasks-memo)))
+             (equal badges (nth 5 (car decknix--tasks-memo))))
         (cdr decknix--tasks-memo)
-      (let ((groups (decknix--tasks-groups jira chores issues skeys)))
+      (let ((groups (decknix--tasks-groups jira chores issues skeys badges)))
         (setq decknix--tasks-memo (cons inputs groups))
         groups))))
 
 (defun decknix--tasks-row-text (row width)
   "Return ROW as one line fitted to WIDTH, with its properties."
   (let* ((working (plist-get row :sessions))
+         (badge (plist-get row :badge))
+         (bface (or (plist-get row :badge-face) 'font-lock-comment-face))
          (kind (plist-get row :kind))
          (glyph (if (bound-and-true-p decknix-sidebar-use-nerd-icons)
                     (pcase kind
-                      ('jira (decknix--layout-nerd-icon #xe75c (if working "#2684ff" "#565f89")))
+                      ('jira (decknix--layout-nerd-icon #xe75c (if (or working badge) "#2684ff" "#565f89")))
                       ('issue (decknix--layout-nerd-icon #xf408 (if working "#7dcfff" "#565f89")))
                       ('chore (decknix--layout-nerd-icon #xf4a0 (if working "#9ece6a" "#565f89")))
                       (_ (if working "●" "·")))
@@ -196,12 +243,17 @@ github-issues.json.  In progress lists issues a session works first."
          (face (alist-get (plist-get row :state) decknix-sidebar-tasks-faces))
          (key (or (plist-get row :key) ""))
          (lead (concat "   " glyph " " (propertize (concat key " ") 'face face)))
-         (room (max 1 (- width (string-width lead))))
+         (badge-w (if badge (1+ (string-width badge)) 0))
+         (room (max 1 (- width (string-width lead) badge-w)))
          (text (or (plist-get row :text) ""))
          (text (if (> (string-width text) room)
                    (concat (truncate-string-to-width text (max 1 (1- room))) "…")
                  text))
-         (line (concat lead (propertize text 'face 'shadow)))
+         (left-part (concat lead (propertize text 'face 'shadow)))
+         (line (if badge
+                   (let ((pad (max 1 (- width (string-width left-part) (string-width badge)))))
+                     (concat left-part (make-string pad ?\s) (propertize badge 'face bface)))
+                 left-part))
          (props (pcase (plist-get row :kind)
                   ('jira (list 'decknix-hub-type 'task
                                'decknix-hub-url (plist-get row :url)

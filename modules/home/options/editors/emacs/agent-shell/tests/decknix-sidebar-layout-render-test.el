@@ -1330,5 +1330,14 @@ hides one silently; Reviews and WIP list only the board's sessions."
                      ("kargo-stages" . "kargo login expired"))
                    (decknix--layout-failing-hub-adapters meta)))))
 
+(ert-deftest decknix-layout-render--compact-review-row-combines-repo-and-pr-on-one-line ()
+  (let* ((session '("*Claude: auto/#413/fub-integration/review*"
+                    "c1" ("review") "asking" "/tmp"))
+         (row (decknix--layout-compact-review-row session "fub-integration" 48
+                                                  '("fub-integration#413"))))
+    (should (= 48 (string-width row)))
+    (should (string-match-p "fub-integration #413" row))
+    (should (string-suffix-p "ask" row))))
+
 (provide 'decknix-sidebar-layout-render-test)
 ;;; decknix-sidebar-layout-render-test.el ends here

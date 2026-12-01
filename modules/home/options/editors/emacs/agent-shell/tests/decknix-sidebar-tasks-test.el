@@ -149,4 +149,20 @@
       (puthash "tasks-all:in-progress" t decknix--layout-expanded)
       (should (string-match-p "… 135 more in Jira" (tasks-test--render))))))
 
+(ert-deftest decknix-tasks--pr-badges-render-right-aligned-and-sort-first ()
+  "Ship-queue `:kind \\='close' tickets and WIP PRs badge their task rows."
+  (let* ((badges (decknix--tasks-pr-badges
+                  nil
+                  (list (list :kind 'close :label "close HX-2"))))
+         (groups (decknix--tasks-groups tasks-test--jira nil nil
+                                        (make-hash-table :test 'equal)
+                                        badges))
+         (rows (plist-get (car groups) :rows)))
+    ;; HX-2 has a `✓prd' badge so it sorts before HX-1 (which has no session/badge).
+    (should (equal '("HX-2" "HX-1")
+                   (mapcar (lambda (r) (plist-get r :key)) rows)))
+    (let ((line (decknix--tasks-row-text (car rows) 50)))
+      (should (= 50 (string-width line)))
+      (should (string-suffix-p "✓prd" line)))))
+
 ;;; decknix-sidebar-tasks-test.el ends here
