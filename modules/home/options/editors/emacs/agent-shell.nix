@@ -2371,6 +2371,20 @@ let
     ];
   };
 
+  # Interactive plan-review surface (#157): `*Plan Review: <session>*'
+  # workbench with pluggable diagram backends (mermaid/mmdc, plantuml,
+  # d2, dot/graphviz), phase/step progress visualization, per-step inline
+  # annotations, HTML canvas (`V'), and `C-c C-c' submit back to the
+  # session.
+  decknix-plan-review-el = mkEmacsTestedPackage {
+    pname = "decknix-plan-review";
+    src = ./agent-shell/plan-review;
+    packageRequires = [ ];
+    testFiles = [
+      "decknix-plan-review-test.el"
+    ];
+  };
+
   # Remembers which PR a branch had, so a merged worktree stops rendering
   # as `wip' with its number thrown away.  `wip' is meant to mean "not yet
   # promoted to a PR"; it also meant "PR merged", because a placeholder row
@@ -3678,7 +3692,10 @@ in
       ]
       ++ (optional cfg.copyRegion.pandoc.enable pandoc)
       ++ (optional (cfg.copyRegion.pdfEngine != null)
-            pdfEnginePackages.${cfg.copyRegion.pdfEngine});
+            pdfEnginePackages.${cfg.copyRegion.pdfEngine})
+      # Diagram CLIs for the `C-c s P' plan-review workbench (#157):
+      # mermaid (`mmdc'), PlantUML (`plantuml'), D2 (`d2'), and Graphviz (`dot').
+      ++ [ mermaid-cli plantuml d2 graphviz ];
 
     # Deploy yasnippet snippets via home.file (symlinks)
     home.file =
@@ -3839,6 +3856,7 @@ in
           decknix-agent-prompt-probe-el
           decknix-hub-pr-memory-el
           decknix-review-threads-el
+          decknix-plan-review-el
           decknix-hub-wt-stale-el
           decknix-agent-welcome-el
           decknix-agent-turn-signals-el
@@ -4548,6 +4566,11 @@ in
         ;; `v' on a board row: the PR's description, CI, threads and the
         ;; agent's saved plan, fetched by `gh' in child processes.
         (require 'decknix-pr-review-view)
+        ;; `C-c s P': interactive plan-review workbench (#157) with
+        ;; pluggable diagram backends (mermaid/PlantUML/D2/Graphviz) and
+        ;; inline step annotations.
+        (require 'decknix-plan-review)
+        (declare-function decknix-plan-review "decknix-plan-review" (&optional buffer))
         ;; The URLs a session is handling: `C-c s O' / `U' / `<' / `>' in
         ;; every agent-shell buffer (bound with the rest of the local
         ;; `C-c s' map below), and `decknix-review-session-mode' switched on
@@ -5970,6 +5993,7 @@ ${optionalString cfg.tableOverlay.enable ''
                      ("s" . decknix-agent-session-picker)
                      ("b" . decknix-agent-switch-buffer)
                      ("g" . decknix-agent-session-grep)
+                     ("P" . decknix-plan-review)
                      ("h" . decknix-agent-session-history)
                      ("x" . decknix-agent-arm-auto-close)
                      ("e" . decknix-agent-compose)
@@ -6035,6 +6059,7 @@ ${optionalString cfg.tableOverlay.enable ''
             "C-c s h" "history"
             "C-c s x" "arm auto-close"
             "C-c s e" "compose"
+            "C-c s P" "plan review (steps + diagrams)"
             "C-c s v" "review last exchange"
             "C-c s V" "review menu"
             "C-c s B" "review board"
@@ -8953,6 +8978,8 @@ returns a fresh plist so the caller's is not mutated."
                       ;; C-c s v — review the last exchange (twin of C-c A v),
                       ;; so the review verb lives under the session prefix too.
                       (define-key map (kbd "v") 'decknix-agent-review)
+                      ;; C-c s P: interactive plan-review workbench (#157).
+                      (define-key map (kbd "P") 'decknix-plan-review)
                       ;; C-c s t — session-scoped tags sub-prefix
                       (define-key tag-map (kbd "l") 'decknix-agent-tag-show)
                       (define-key tag-map (kbd "a") 'decknix-agent-tag-add)
@@ -8995,6 +9022,7 @@ returns a fresh plist so the caller's is not mutated."
                         "C-c s <" "previous URL in buffer"
                         "C-c s >" "next URL in buffer"
                         "C-c s a" "resources (sub-agents/PRs)"
+                        "C-c s P" "plan review (steps + diagrams)"
                         "C-c s v" "review last exchange"
                         "C-c s t"   "tags…"
                         "C-c s t l" "list / filter by tag"

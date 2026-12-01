@@ -256,7 +256,9 @@ genuinely happened and are left untouched."
 ;; ---------------------------------------------------------------------------
 
 (defcustom decknix-agent-tab-resident-regexps
-  '("\\`\\*Agent Context: ")
+  '("\\`\\*Agent Context: "
+    "\\`\\*Plan Review: "
+    "\\`\\*PR Review: ")
   "Buffer-name patterns that must stay on the Agents tab.
 
 agent-shell isolates that tab: `agent-shell-workspace--redirect-display'

@@ -172,6 +172,19 @@ in
       };
     };
 
+    swift = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Enable Swift MAJOR MODE (`swift-mode') for .swift files.
+
+          LSP navigation, completion and diagnostics come from `lsp.swift.enable'
+          (which wires `sourcekit-lsp' into Eglot).
+        '';
+      };
+    };
+
     protobuf = {
       enable = mkOption {
         type = types.bool;
@@ -274,6 +287,7 @@ in
         # Tier 4: Additional Languages
         ++ (optionals cfg.rust.enable [ rust-mode ])
         ++ (optionals cfg.go.enable [ go-mode ])
+        ++ (optionals cfg.swift.enable [ swift-mode ])
         ++ (optionals cfg.protobuf.enable [ protobuf-mode ])
         ++ (optionals cfg.thrift.enable [ thrift ])
         ++ (optionals cfg.graphql.enable [ graphql-mode ])
@@ -446,7 +460,8 @@ in
         ;; Cargo - Rust package manager integration
         ;; M-x cargo-* commands: cargo-build, cargo-run, cargo-test, cargo-bench, etc.
         (use-package cargo
-          :hook (rust-mode . cargo-minor-mode)
+          :hook ((rust-mode . cargo-minor-mode)
+                 (rust-ts-mode . cargo-minor-mode))
           :config
           ;; Cargo.toml is handled by toml-mode for editing
           ;; cargo-minor-mode adds C-c C-c prefix keybindings:
@@ -462,6 +477,11 @@ in
           :mode "\\.go\\'"
           :config
           (add-hook 'before-save-hook 'gofmt-before-save))
+
+      '' + optionalString cfg.swift.enable ''
+        ;; == Swift ==
+        (use-package swift-mode
+          :mode "\\.swift\\'")
 
       '' + optionalString cfg.protobuf.enable ''
         ;; == Protocol Buffers ==
