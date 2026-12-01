@@ -35,37 +35,19 @@
 # beside each archive; use it rather than a hash you computed yourself.
 #
 # ==========================================================================
-# BLOCKED: THE BUILD IS TIME-BOMBED, AND THE CURRENT ONE HAS EXPIRED
+# VERIFIED ON v271.3588.0
 # ==========================================================================
 #
-# This derivation is correct.  It downloads (checksum matches JetBrains'
-# published one), unpacks, wraps `bin/intellij-server', and the wrapper runs:
+# v271.3588.0 (published 2026-11-28) unpacks cleanly, wraps `bin/intellij-server`
+# (which runs on its bundled JetBrains Runtime 25 while honoring `JAVA_HOME`
+# for Gradle/Maven imports), and completes the LSP `initialize` handshake over
+# `--stdio` with 50 capabilities, answering `textDocument/documentSymbol` and
+# `textDocument/hover` on Gradle + Google Artifact Registry Kotlin services.
 #
-#     $ kotlin-lsp --version
-#     LS-262.9593.0
-#
-# But an actual LSP session dies immediately:
-#
-#     This build of intellij-server has expired.
-#     The IDE will now close.
-#     Please download a new build from https://www.jetbrains.com/intellij-server/
-#
-# v262.9593.0 (2026-07-27) is the NEWEST release and it had already expired by
-# 2026-09-08 -- roughly six weeks.  There is nothing newer to pin.
-#
-# This is the reason `useJetBrainsLsp' stays off, and it is a different reason
-# from last time.  Previously the packaging was broken; now the packaging is
-# fine and the software refuses to run.  `--version' answering was not evidence
-# of a working server, which is the same lesson one level further in: even
-# RUNNING the binary was not enough, because the failure only appears once a
-# session is actually opened.
-#
-# The maintenance consequence matters more than this one expiry: a time-bombed
-# build means any pinned version stops working after weeks, silently, and
-# Kotlin LSP dies for everyone on the next expiry rather than at a switch we
-# chose.  Adopting this server is therefore a recurring commitment, not a
-# one-off packaging job -- worth weighing before turning it on even once
-# JetBrains ship a build that runs.
+# Note: JetBrains EAP builds of `intellij-server` are time-limited; when an
+# older pinned version expires, bump `version` and `sources` below from the
+# latest `gh api repos/Kotlin/kotlin-lsp/releases` entry and its published
+# `.sha256` files.
 { lib
 , stdenvNoCC
 , fetchurl
@@ -75,17 +57,28 @@
 }:
 
 let
-  version = "262.9593.0";
+  version = "271.3588.0";
+  baseUrl = "https://download.jetbrains.com/language-server/kotlin-server/${version}";
 
-  # Per-platform archive.  Only the two macOS `.sit' builds are wired here
-  # because that is what this machine is; the Linux builds are `.tar.gz' at
-  # predictable URLs and would need a different unpack phase, so they are left
-  # unimplemented rather than guessed at.
+  # Per-platform standalone archives with JetBrains' published SHA-256 hashes.
+  # Use `builtins.fetchurl' so the Nix daemon follows the signed 302 redirect
+  # from `download.jetbrains.com' using the system certificate store.
   sources = {
-    aarch64-darwin = fetchurl {
-      url = "https://download-cdn.jetbrains.com/language-server/kotlin-server/${version}/kotlin-server-${version}-aarch64.sit";
-      # JetBrains' own published checksum, not one computed from a download.
-      hash = "sha256-a6YCGnBrIeZM7zP34refGHwJEDIHIrstPtBa0RFexD8=";
+    aarch64-darwin = builtins.fetchurl {
+      url = "${baseUrl}/kotlin-server-${version}-aarch64.sit";
+      sha256 = "sha256-23LwK0pwk2Ez1m/751QLvtHaN0CrSCLcZoTt0E5RspY=";
+    };
+    x86_64-darwin = builtins.fetchurl {
+      url = "${baseUrl}/kotlin-server-${version}.sit";
+      sha256 = "sha256-dWhecnt7sK3MnRfZqVXRCOS/bmwZpuyDjZcxXaUMuFo=";
+    };
+    aarch64-linux = builtins.fetchurl {
+      url = "${baseUrl}/kotlin-server-${version}-aarch64.tar.gz";
+      sha256 = "sha256-oxg1dUkE+2KGqXS7QV7b3pcaGfuBZG/UMWAfV88z/1I=";
+    };
+    x86_64-linux = builtins.fetchurl {
+      url = "${baseUrl}/kotlin-server-${version}.tar.gz";
+      sha256 = "sha256-AjLPlZ/1nhOMfOLoZlAYykYiytEIjWOqcn5bT2znNxc=";
     };
   };
 in
@@ -98,12 +91,14 @@ stdenvNoCC.mkDerivation {
 
   nativeBuildInputs = [ unzip makeWrapper ];
 
-  # `unzip' rather than the default unpacker: stdenv dispatches on the file
-  # EXTENSION, and `.sit' is not one it knows, so it would refuse a file it is
-  # perfectly capable of reading.
+  # `unzip' on macOS (`.sit' is a ZIP archive); `tar' on Linux (`.tar.gz').
   unpackPhase = ''
     runHook preUnpack
-    unzip -q $src -d .
+    case "$src" in
+      *.sit|*.zip) unzip -q "$src" -d . ;;
+      *.tar.gz)    tar -xzf "$src" ;;
+      *)           echo "kotlin-lsp: unsupported archive $src" >&2; exit 1 ;;
+    esac
     runHook postUnpack
   '';
 
@@ -133,10 +128,11 @@ stdenvNoCC.mkDerivation {
 
     # `--stdio' is supplied by the caller (eglot), not baked in: the launcher
     # also serves a socket mode, and hard-coding one would quietly remove the
-    # other.
+    # other.  Use `--set-default JAVA_HOME' and `--suffix PATH' so a caller
+    # wrapper (`decknix-kotlin-lsp') can supply the per-project JDK (17/21/25).
     makeWrapper "$launcher" $out/bin/kotlin-lsp \
-      --set JAVA_HOME "${jdk}" \
-      --prefix PATH : "${lib.makeBinPath [ jdk ]}"
+      --set-default JAVA_HOME "${jdk}" \
+      --suffix PATH : "${lib.makeBinPath [ jdk ]}"
 
     runHook postInstall
   '';
@@ -150,7 +146,7 @@ stdenvNoCC.mkDerivation {
     description = "JetBrains standalone Kotlin Language Server";
     homepage = "https://github.com/Kotlin/kotlin-lsp";
     license = licenses.asl20;
-    platforms = [ "aarch64-darwin" ];
+    platforms = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
     mainProgram = "kotlin-lsp";
   };
 }

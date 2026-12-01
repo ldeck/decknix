@@ -6,17 +6,20 @@ let
   cfg = config.programs.emacs.decknix.lsp;
 
   # Kotlin LSP choice.  JetBrains' official kotlin-lsp is IntelliJ-powered and
-  # is the only server that resolves modern Gradle monorepos — centralised
-  # repos, Google Artifact Registry, JDK 25, Kotlin 2.3 (fwcd's 1.3.13 cannot;
-  # see #170).  We are NOT using it yet: see `useJetBrainsLsp' below.
-  # Our own derivation (pkgs/kotlin-lsp), NOT the nix-casks input.  That input
-  # resolved and built while shipping a 0 MB stub with a dangling symlink, so
-  # "the attribute exists" told us nothing.  This one unpacks the standalone
-  # archive and wraps `bin/intellij-server'; verified by running it
-  # (`--version' -> LS-262.9593.0), not by building it.
+  # resolves modern Gradle monorepos (centralised repos, Google Artifact
+  # Registry, JDK 25, Kotlin 2.4).  Our own derivation (`pkgs/kotlin-lsp',
+  # v271.3588.0) unpacks the standalone archive and wraps `bin/intellij-server';
+  # verified over stdio and Eglot (50 capabilities, `documentSymbol' and
+  # `hover' on Gradle + GAR services).
+  kotlinLspPath =
+    if builtins.pathExists ../../pkgs/kotlin-lsp
+    then ../../pkgs/kotlin-lsp
+    else ../../../../../pkgs/kotlin-lsp;
   jetbrainsKotlinLsp =
-    let drv = pkgs.callPackage ../../../../../pkgs/kotlin-lsp { };
-    in if pkgs.stdenv.hostPlatform.system == "aarch64-darwin" then drv else null;
+    let drv = pkgs.callPackage kotlinLspPath { };
+    in if builtins.elem pkgs.stdenv.hostPlatform.system
+                        [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ]
+       then drv else null;
   useJetBrainsKotlin =
     cfg.kotlin.enable && cfg.kotlin.useJetBrainsLsp && jetbrainsKotlinLsp != null;
   kotlinPkg = if useJetBrainsKotlin then jetbrainsKotlinLsp else pkgs.kotlin-language-server;
@@ -37,46 +40,10 @@ let
   };
   kotlinDefaultJdk = pkgs.zulu21;
 
-  # The launcher to exec, bypassing nixpkgs' own wrapper.
-  #
-  # `${kotlinPkg}/bin/kotlin-language-server' is a generated wrapper whose
-  # second line is an UNCONDITIONAL `export JAVA_HOME=<zulu-21>'.  It
-  # therefore overwrote whatever JAVA_HOME this wrapper had just chosen,
-  # and the per-project JDK selection below was inert from the day it was
-  # written -- confirmed by reading the running server's environment:
-  # JAVA_HOME was zulu-21 on a worktree that resolves to 25, while
-  # GRADLE_USER_HOME and GRADLE_RO_DEP_CACHE (which nothing clobbers) were
-  # ours.  It passed its own acceptance test only because the repo it was
-  # verified on resolves to 21 as well, so the two agreed by coincidence.
-  #
-  # `.kotlin-language-server-wrapped' is the real Gradle start script,
-  # which honours JAVA_HOME from the environment.
-  #
-  # A missing file THROWS rather than falling back.  A silent fallback is
-  # exactly how this defect stayed invisible for a week; a failed
-  # evaluation names the problem and is a one-line fix if nixpkgs ever
-  # renames the wrapped binary.
-  kotlinInnerLauncher =
-    let wrapped = "${kotlinPkg}/bin/.kotlin-language-server-wrapped";
-    in if builtins.pathExists wrapped
-       then wrapped
-       else throw ("decknix-kotlin-lsp: ${wrapped} is missing. nixpkgs' "
-                   + "wrapper exports its own JAVA_HOME, so going through "
-                   + "it would silently disable per-project JDK selection. "
-                   + "Point kotlinInnerLauncher at the new unwrapped path.");
-
-  # Gradle cache for the language server, kept OFF the interactive one.
-  #
-  # The server fires one `gradlew' per subproject per task type, and those
-  # runs serialise against whatever build the user is running: an identical
-  # `buildSrc' resolution measured 7s alone and 53s concurrent.  A private
-  # GRADLE_USER_HOME removes the write-lock contention in both directions;
-  # GRADLE_RO_DEP_CACHE points at the shared dependency cache so this does
-  # NOT re-download the world -- Gradle reads it without taking locks.
-  kotlinServerWrapper = pkgs.writeShellScriptBin "decknix-kotlin-lsp" ''
-    set -eu
-
-    # Eglot starts the server with cwd = project root.
+  # Shared shell snippet that detects the JDK major version (17/21/25) declared
+  # by the current project root (`$root/.java-version` or Gradle toolchain) and
+  # exports `JAVA_HOME` + `PATH`.
+  jdkSelectSnippet = ''
     root="''${PWD}"
 
     detect_jdk_major() {
@@ -111,16 +78,59 @@ let
       *)  export JAVA_HOME="${kotlinDefaultJdk}" ;;
     esac
     export PATH="$JAVA_HOME/bin:$PATH"
+    proj_hash="$(printf '%s' "$root" | /usr/bin/shasum -a 256 2>/dev/null | cut -c1-16 || printf 'default')"
+  '';
 
-    # Private Gradle home; shared dependency cache read-only.
+  # The launcher to exec when falling back to fwcd `kotlin-language-server',
+  # bypassing nixpkgs' own wrapper (which unconditionally exports JAVA_HOME to
+  # zulu-21).
+  kotlinInnerLauncher =
+    if useJetBrainsKotlin then "${jetbrainsKotlinLsp}/bin/kotlin-lsp"
+    else
+      let wrapped = "${pkgs.kotlin-language-server}/bin/.kotlin-language-server-wrapped";
+      in if builtins.pathExists wrapped
+         then wrapped
+         else throw ("decknix-kotlin-lsp: ${wrapped} is missing. nixpkgs' "
+                     + "wrapper exports its own JAVA_HOME, so going through "
+                     + "it would silently disable per-project JDK selection. "
+                     + "Point kotlinInnerLauncher at the new unwrapped path.");
+
+  # Kotlin LSP wrapper: selects JAVA_HOME per project, isolates caches, and
+  # passes a deterministic per-project `--system-path' to JetBrains kotlin-lsp
+  # so multiple open projects never collide on `intellij-server's lock and
+  # warm indexes persist across restarts.
+  kotlinServerWrapper = pkgs.writeShellScriptBin "decknix-kotlin-lsp" (''
+    set -eu
+    ${jdkSelectSnippet}
+  '' + (if useJetBrainsKotlin then ''
+    sys_dir="''${XDG_CACHE_HOME:-$HOME/.cache}/decknix/kotlin-lsp-system/''${proj_hash}"
+    mkdir -p "$sys_dir"
+    exec "${jetbrainsKotlinLsp}/bin/kotlin-lsp" --stdio "--system-path=$sys_dir" "$@"
+  '' else ''
     export GRADLE_USER_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}/decknix/kotlin-lsp-gradle"
     mkdir -p "$GRADLE_USER_HOME"
     if [ -d "$HOME/.gradle/caches/modules-2" ]; then
       export GRADLE_RO_DEP_CACHE="$HOME/.gradle/caches"
     fi
-
     exec "${kotlinInnerLauncher}" "$@"
+  ''));
+
+  # Java LSP (`jdtls') wrapper: selects JAVA_HOME per project, isolates the
+  # Gradle user home, and uses a full-path hash for `-data' (upstream `jdtls.py'
+  # hashes only `basename(cwd)', which collides across worktrees).
+  jdtlsServerWrapper = pkgs.writeShellScriptBin "decknix-jdtls" ''
+    set -eu
+    ${jdkSelectSnippet}
+    data_dir="''${XDG_CACHE_HOME:-$HOME/.cache}/decknix/jdtls-data/''${proj_hash}"
+    mkdir -p "$data_dir"
+    export GRADLE_USER_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}/decknix/jdtls-gradle"
+    mkdir -p "$GRADLE_USER_HOME"
+    if [ -d "$HOME/.gradle/caches/modules-2" ]; then
+      export GRADLE_RO_DEP_CACHE="$HOME/.gradle/caches"
+    fi
+    exec "${pkgs.jdt-language-server}/bin/jdtls" -data "$data_dir" "$@"
   '';
+
   # The java-debug plugin jar.  jdtls loads it as an OSGi bundle and only
   # then advertises `vscode.java.resolveClasspath' /
   # `vscode.java.startDebugSession' -- the two commands dape's `jdtls'
@@ -132,30 +142,30 @@ let
     "${javaDebugExt}/share/vscode/extensions/vscjava.vscode-java-debug/server/"
     + "com.microsoft.java.debug.plugin-0.53.1.jar";
 
-  # jdtls is registered with a SUBCLASS when JVM debugging is on, purely so
-  # `eglot-initialization-options' can carry the java-debug bundle.  Eglot
-  # has no per-server initializationOptions slot on a plain contact, so the
-  # subclass is the seam.  Without debugging it stays a plain contact --
-  # same server, one less moving part.
-  jdtlsServerElisp =
-    if (cfg.dap.enable && cfg.dapAdapters.jvm) then ''
-          ;; Subclass so jdtls receives `:bundles' at initialize.  Loading
-          ;; the java-debug OSGi bundle is what makes jdtls advertise
-          ;; `vscode.java.resolveClasspath' and `vscode.java.startDebugSession',
-          ;; the two commands dape's `jdtls' config calls.  Without it dape
-          ;; refuses with "Jdtls instance does not bundle java-debug-server".
+  # jdtls is registered with `decknix-eglot-jdtls' so `eglot-initialization-options'
+  # supplies the declared JavaSE-17 / JavaSE-21 / JavaSE-25 runtimes (and the
+  # java-debug OSGi bundle when JVM debugging is enabled).
+  jdtlsBundlesElisp =
+    optionalString (cfg.dap.enable && cfg.dapAdapters.jvm)
+      '':bundles (vector "${javaDebugBundle}")'';
+  jdtlsServerElisp = ''
           (defclass decknix-eglot-jdtls (eglot-lsp-server) ()
-            :documentation "jdtls with the java-debug bundle loaded.")
+            :documentation "jdtls with multi-JDK runtimes and optional java-debug bundle.")
           (cl-defmethod eglot-initialization-options
             ((server decknix-eglot-jdtls))
             (ignore server)
-            (list :bundles (vector "${javaDebugBundle}")))
+            (list ${jdtlsBundlesElisp}
+                  :settings
+                  (list :java
+                        (list :configuration
+                              (list :runtimes
+                                    (vector (list :name "JavaSE-17" :path "${kotlinJdks."17"}")
+                                            (list :name "JavaSE-21" :path "${kotlinJdks."21"}")
+                                            (list :name "JavaSE-25" :path "${kotlinJdks."25"}")))))))
           (add-to-list 'eglot-server-programs
-                       '((java-mode java-ts-mode) decknix-eglot-jdtls "jdtls"))
-    '' else ''
-          (add-to-list 'eglot-server-programs
-                       '((java-mode java-ts-mode) . ("jdtls")))
-    '';
+                       '((java-mode java-ts-mode) decknix-eglot-jdtls
+                         "${jdtlsServerWrapper}/bin/decknix-jdtls"))
+  '';
 
   # Tree-sitter grammars, packaged the way Emacs expects to find them:
   # `$out/lib/libtree-sitter-<lang>.dylib'.  Curated rather than
@@ -209,12 +219,10 @@ let
   '';
 
   # Eglot server-programs command for Kotlin (elisp list literal).
-  kotlinServerElisp =
-    if useJetBrainsKotlin
-    then ''("kotlin-lsp" "--stdio")''
-    # The wrapper, not the bare server: it picks the JDK from the project
-    # and keeps the server's Gradle cache off the interactive one.
-    else ''("${kotlinServerWrapper}/bin/decknix-kotlin-lsp")'';
+  # Always invokes `decknix-kotlin-lsp', which selects the per-project JDK and
+  # dispatches to JetBrains `kotlin-lsp --stdio --system-path=...' (or fwcd
+  # `kotlin-language-server' when `kotlin.useJetBrainsLsp' is false).
+  kotlinServerElisp = ''("${kotlinServerWrapper}/bin/decknix-kotlin-lsp")'';
 in
 {
   options.programs.emacs.decknix.lsp = {
@@ -237,32 +245,15 @@ in
 
     kotlin.useJetBrainsLsp = mkOption {
       type = types.bool;
-      default = false;
+      default = true;
       description = ''
-        Use JetBrains' official kotlin-lsp instead of fwcd/kotlin-language-server.
+        Use JetBrains' official kotlin-lsp (`pkgs/kotlin-lsp', v271.3588.0)
+        instead of fwcd/kotlin-language-server.
 
-        OFF by default because the nix-casks route is BROKEN, and turning it on
-        breaks Kotlin LSP entirely rather than degrading it.  nix-casks
-        auto-generates the cask's `binary' stanza but never unpacks the `.sit'
-        payload: the derivation builds, the attribute resolves
-        (`kotlin-lsp-262.9593.0'), and the output is a 0 MB stub whose
-        `bin/kotlin-lsp' is a DANGLING symlink to a `kotlin-server-*/kotlin-lsp.sh'
-        that was never extracted.  Eglot then reports
-
-            [eglot] (warning) Searching for program: No such file or directory, kotlin-lsp
-
-        and no Kotlin server runs at all, even though fwcd's is installed.
-        Verifying that the attribute resolved was not evidence the binary worked.
-
-        Re-enabling this needs a real derivation, not this input.  The groundwork:
-        JetBrains' standalone archive
-        (`kotlin-server-<ver>-aarch64.sit', linked from the Kotlin/kotlin-lsp
-        release notes) is despite its extension a plain ZIP (`PK\x03\x04'), so
-        `unzip' unpacks it — no StuffIt handling required — and it ships the
-        `kotlin-lsp.sh' launcher meant for editors other than VS Code.  Note the
-        VS Code `.vsix' build is NOT a substitute: it launches
-        `intellij-server --socket 0', i.e. TCP on an ephemeral port, not stdio,
-        so `kotlinServerElisp' above would also need rewriting for it.
+        Powered by the IntelliJ analysis engine and Gradle Tooling API, resolving
+        modern Gradle monorepos, Google Artifact Registry dependencies, JDK 25,
+        and Kotlin 2.4.  Wrapped by `decknix-kotlin-lsp' with per-project
+        `JAVA_HOME' (17/21/25) and per-project `--system-path'.
       '';
     };
 
@@ -428,8 +419,8 @@ in
   config = mkIf cfg.enable {
     # Install language servers via Nix
     home.packages =
-      (optionals cfg.kotlin.enable [ kotlinPkg ])
-      ++ (optionals cfg.java.enable [ pkgs.jdt-language-server ])
+      (optionals cfg.kotlin.enable [ kotlinPkg kotlinServerWrapper ])
+      ++ (optionals cfg.java.enable [ pkgs.jdt-language-server jdtlsServerWrapper ])
       ++ (optionals cfg.nix.enable [ pkgs.nixd ])
       ++ (optionals cfg.terraform.enable [ pkgs.terraform-ls ])
       ++ (optionals cfg.rust.enable [ pkgs.rust-analyzer ])
@@ -452,13 +443,38 @@ in
         ;;; LSP Configuration (Eglot)
         ;;; Generated by decknix - provides IDE features via Language Server Protocol
 
+        ;; == Project root markers for multi-module Gradle & Nix flakes ==
+        ;; Ensures `project.el' and Eglot anchor at the multi-module Gradle
+        ;; root (`settings.gradle.kts' / `settings.gradle') or Nix flake root
+        ;; (`flake.nix'), including inside git worktrees.
+        (with-eval-after-load 'project
+          (dolist (marker '("settings.gradle.kts" "settings.gradle" "flake.nix"))
+            (add-to-list 'project-vc-extra-root-markers marker)))
+
+        ;; == Review-worktree guard for JVM language servers ==
+        ;; Ephemeral PR review worktrees (`-worktrees/review-*' or `/review-pr-*')
+        ;; skip automatic Gradle/JVM server startup on buffer open so reading a
+        ;; diff never triggers a multi-minute cold Gradle import (`specs/language-tooling.md'
+        ;; section 5.0.1).  Manual `M-x eglot' still connects on demand.
+        (defun decknix--review-worktree-buffer-p (&optional buffer)
+          "Non-nil when BUFFER visits a file inside an ephemeral PR review worktree."
+          (let ((path (buffer-file-name (or buffer (current-buffer)))))
+            (and (stringp path)
+                 (string-match-p "\\(?:-worktrees/review-\\|/review-pr-\\)" path)
+                 t)))
+
+        (defun decknix--eglot-ensure-jvm ()
+          "Start Eglot in a JVM buffer unless it is inside a PR review worktree."
+          (unless (decknix--review-worktree-buffer-p (current-buffer))
+            (eglot-ensure)))
+
         ;; == Eglot: Built-in LSP client ==
         (use-package eglot
           :commands (eglot eglot-ensure)
-          :hook ((kotlin-mode . eglot-ensure)
-                 (kotlin-ts-mode . eglot-ensure)
-                 (java-mode . eglot-ensure)
-                 (java-ts-mode . eglot-ensure)
+          :hook ((kotlin-mode . decknix--eglot-ensure-jvm)
+                 (kotlin-ts-mode . decknix--eglot-ensure-jvm)
+                 (java-mode . decknix--eglot-ensure-jvm)
+                 (java-ts-mode . decknix--eglot-ensure-jvm)
                  (nix-mode . eglot-ensure)
                  (terraform-mode . eglot-ensure)
                  (rust-mode . eglot-ensure)
@@ -537,9 +553,12 @@ in
         ;; inlay hints toggle with `C-c l h'.  Scoped to Kotlin buffers
         ;; managed by eglot, so every other language keeps its defaults.
         (defun decknix--kotlin-eglot-calm-idle-path ()
-          "Stop idle-triggered LSP requests in this Kotlin buffer.
-Leaves the on-demand commands alone; only the automatic paths are cut."
-          (when (derived-mode-p 'kotlin-mode 'kotlin-ts-mode)
+          "Stop idle-triggered LSP requests in this JVM (Kotlin/Java) buffer.
+Leaves the on-demand commands alone; only the automatic paths are cut so
+background Gradle imports never freeze Emacs on a synchronous completion
+request."
+          (when (derived-mode-p 'kotlin-mode 'kotlin-ts-mode
+                                'java-mode 'java-ts-mode)
             ;; The synchronous one.  This is the freeze.
             (setq-local corfu-auto nil)
             ;; `compose' waits for hover AND signatureHelp before showing
