@@ -2385,6 +2385,19 @@ let
     ];
   };
 
+  # Unified task lineage (#154) and per-session subtask-journey timeline
+  # (#155, bound to `C-c s j'): threads `task -> subtasks -> sessions ->
+  # PRs -> deploy -> done' with roll-up phase and attention.
+  decknix-task-lineage-el = mkEmacsTestedPackage {
+    pname = "decknix-task-lineage";
+    src = ./agent-shell/lineage;
+    packageRequires = [ ];
+    extraSiteFiles = [ "decknix-task-journey.el" ];
+    testFiles = [
+      "decknix-task-lineage-test.el"
+    ];
+  };
+
   # Remembers which PR a branch had, so a merged worktree stops rendering
   # as `wip' with its number thrown away.  `wip' is meant to mean "not yet
   # promoted to a PR"; it also meant "PR merged", because a placeholder row
@@ -3857,6 +3870,7 @@ in
           decknix-hub-pr-memory-el
           decknix-review-threads-el
           decknix-plan-review-el
+          decknix-task-lineage-el
           decknix-hub-wt-stale-el
           decknix-agent-welcome-el
           decknix-agent-turn-signals-el
@@ -4571,6 +4585,11 @@ in
         ;; inline step annotations.
         (require 'decknix-plan-review)
         (declare-function decknix-plan-review "decknix-plan-review" (&optional buffer))
+        ;; `C-c s j': unified task lineage (#154) and per-session subtask
+        ;; journey timeline (#155).
+        (require 'decknix-task-lineage)
+        (require 'decknix-task-journey)
+        (declare-function decknix-task-journey "decknix-task-journey" (&optional buffer))
         ;; The URLs a session is handling: `C-c s O' / `U' / `<' / `>' in
         ;; every agent-shell buffer (bound with the rest of the local
         ;; `C-c s' map below), and `decknix-review-session-mode' switched on
@@ -5994,6 +6013,7 @@ ${optionalString cfg.tableOverlay.enable ''
                      ("b" . decknix-agent-switch-buffer)
                      ("g" . decknix-agent-session-grep)
                      ("P" . decknix-plan-review)
+                     ("j" . decknix-task-journey)
                      ("h" . decknix-agent-session-history)
                      ("x" . decknix-agent-arm-auto-close)
                      ("e" . decknix-agent-compose)
@@ -6060,6 +6080,7 @@ ${optionalString cfg.tableOverlay.enable ''
             "C-c s x" "arm auto-close"
             "C-c s e" "compose"
             "C-c s P" "plan review (steps + diagrams)"
+            "C-c s j" "task journey (task->PR->deploy)"
             "C-c s v" "review last exchange"
             "C-c s V" "review menu"
             "C-c s B" "review board"
@@ -8980,6 +9001,8 @@ returns a fresh plist so the caller's is not mutated."
                       (define-key map (kbd "v") 'decknix-agent-review)
                       ;; C-c s P: interactive plan-review workbench (#157).
                       (define-key map (kbd "P") 'decknix-plan-review)
+                      ;; C-c s j: per-session subtask-journey timeline (#155).
+                      (define-key map (kbd "j") 'decknix-task-journey)
                       ;; C-c s t — session-scoped tags sub-prefix
                       (define-key tag-map (kbd "l") 'decknix-agent-tag-show)
                       (define-key tag-map (kbd "a") 'decknix-agent-tag-add)
@@ -9023,6 +9046,7 @@ returns a fresh plist so the caller's is not mutated."
                         "C-c s >" "next URL in buffer"
                         "C-c s a" "resources (sub-agents/PRs)"
                         "C-c s P" "plan review (steps + diagrams)"
+                        "C-c s j" "task journey (task->PR->deploy)"
                         "C-c s v" "review last exchange"
                         "C-c s t"   "tags…"
                         "C-c s t l" "list / filter by tag"
