@@ -4,6 +4,7 @@ with lib;
 
 let
   cfg = config.decknix.cli.extensions;
+  loginsCfg = config.decknix.cli.logins;
 
   # Type definition for extensions
   extensionType = types.submodule {
@@ -19,7 +20,31 @@ let
     };
   };
 
+  # Type definition for org-derived / core login checks (`decknix login`, #171)
+  loginType = types.submodule {
+    options = {
+      org = mkOption {
+        type = types.str;
+        default = "core";
+        description = "Organisation or layer that owns this login (e.g. `core` or an org name).";
+      };
+      description = mkOption {
+        type = types.str;
+        description = "Human-readable description of the service or tool.";
+      };
+      check = mkOption {
+        type = types.str;
+        description = "Shell command that exits 0 when authenticated and non-zero when expired or signed out.";
+      };
+      login = mkOption {
+        type = types.str;
+        description = "Interactive shell command to authenticate or refresh credentials.";
+      };
+    };
+  };
+
   extensionNames = builtins.attrNames cfg;
+  loginNames = builtins.attrNames loginsCfg;
 
   # Build the completion entries for extensions
   extensionCompletions = concatMapStringsSep "\n" (name:
@@ -38,6 +63,7 @@ let
       commands=(
         'switch:Switch system configuration'
         'update:Update flake inputs'
+        'login:Check or perform logins across configured orgs and tools'
         'help:Show help for a command'
     ${extensionCompletions}
       )
@@ -60,6 +86,15 @@ let
               ;;
             update)
               _arguments '1:input:(decknix)'
+              ;;
+            login)
+              _arguments \
+                '--status[Show login status without running interactive login]' \
+                '--expired[Run interactive login for all expired/signed-out tools]' \
+                '--all[Run interactive login for all matching tools]' \
+                '--org[Filter by org name]:org:' \
+                '--json[Output status in JSON format]' \
+                '*:target:(${concatStringsSep " " loginNames})'
               ;;
             help)
               local -a help_cmds
@@ -95,14 +130,50 @@ in {
     };
   };
 
-  config = mkIf (cfg != {}) {
-    # 1. Install zsh completions (includes built-in + extension commands)
-    home.packages = [ completionScript ];
-
-    # 2. Generate home-level extensions.json for the Rust binary
-    home.file.".config/decknix/extensions.json".text = builtins.toJSON (
-      mapAttrs (n: v: { inherit (v) description command; }) cfg
-    );
+  options.decknix.cli.logins = mkOption {
+    type = types.attrsOf loginType;
+    default = {};
+    description = ''
+      Composable registry of authenticated tools and services for `decknix login` (#171).
+      Core modules and org overlay flakes each contribute their own entries
+      (tagged with `org`), which are written to `~/.config/decknix/logins.json`.
+    '';
   };
+
+  config = mkMerge [
+    {
+      decknix.cli.logins = {
+        gh = {
+          org = mkDefault "core";
+          description = mkDefault "GitHub CLI";
+          check = mkDefault "gh auth status >/dev/null 2>&1";
+          login = mkDefault "gh auth login";
+        };
+      } // optionalAttrs (config.decknix.ai.claude.enable or false) {
+        claude = {
+          org = mkDefault "core";
+          description = mkDefault "Claude Code";
+          check = mkDefault "claude auth status >/dev/null 2>&1";
+          login = mkDefault "claude auth login";
+        };
+      };
+    }
+
+    (mkIf (cfg != {} || loginsCfg != {}) {
+      home.packages = [ completionScript ];
+    })
+
+    (mkIf (cfg != {}) {
+      home.file.".config/decknix/extensions.json".text = builtins.toJSON (
+        mapAttrs (n: v: { inherit (v) description command; }) cfg
+      );
+    })
+
+    (mkIf (loginsCfg != {}) {
+      home.file.".config/decknix/logins.json".text = builtins.toJSON (
+        mapAttrs (n: v: { inherit (v) org description check login; }) loginsCfg
+      );
+    })
+  ];
 }
 

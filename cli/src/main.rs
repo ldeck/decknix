@@ -17,6 +17,7 @@ mod repo_sync;
 mod wt_finished;
 mod emacs_cycle;
 mod hub_settings;
+mod login;
 mod secrets;
 
 // 1. Static Core Commands
@@ -93,6 +94,8 @@ enum Commands {
         #[command(subcommand)]
         action: secrets::SecretsAction,
     },
+    /// Check status of and perform logins across core and org tools
+    Login(login::LoginArgs),
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
         /// Actually perform the copies and commits
@@ -2358,6 +2361,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Secrets { action }) => {
             secrets::run(action)?;
+        }
+        Some(Commands::Login(args)) => {
+            let code = login::run(&args);
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Some(Commands::External(args)) => {
             let cmd_name = &args[0];

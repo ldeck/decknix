@@ -31,6 +31,12 @@
     # `inputs.emacs-flake`). Auto-imports its darwinModules, homeModules /
     # homeManagerModules, overlays.default, and packages.<system>.default.
     emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or null),
+    # Additive external flakes (editors, IDEs, platforms, org overlays, tools).
+    # Each flake's `darwinModules.default` (or `daemon`), `homeModules.default`
+    # (or `homeManagerModules.default`), and `overlays.default` are composed
+    # automatically without decknix needing a hardcoded list of flakes.
+    # Can also be specified by input name in `settings.flakes = [ "deckmacs" ... ]`.
+    flakes ? [],
   }:
   let
     decknix = inputs.decknix or (throw "mkSystem: inputs must include 'decknix'");
@@ -44,6 +50,7 @@
       hostname = "setup-required";
       system   = "aarch64-darwin";
       role     = "developer";
+      flakes   = [];
     };
 
     merged = defaults // settings;
@@ -59,31 +66,51 @@
 
     hasInTreeDarwinEmacs = builtins.pathExists ../modules/darwin/emacs.nix;
 
-    emacsDarwinModules =
-      lib.optionals (emacsFlake != null && (!(inputs ? deckmacs) || !hasInTreeDarwinEmacs)) (
-        lib.optional ((emacsFlake.darwinModules or { }) ? default)
-          emacsFlake.darwinModules.default
-        ++ lib.optional (!((emacsFlake.darwinModules or { }) ? default) && (emacsFlake.darwinModules or { }) ? daemon)
-          emacsFlake.darwinModules.daemon
-      );
+    settingsFlakes =
+      lib.concatMap (name:
+        if builtins.isString name then
+          lib.optional (inputs ? ${name}) inputs.${name}
+        else
+          [ name ]
+      ) (merged.flakes or []);
 
-    emacsHomeModules =
-      lib.optional (emacsFlake != null && (emacsFlake.homeModules or { }) ? default)
-        emacsFlake.homeModules.default
-      ++ lib.optional (emacsFlake != null && !((emacsFlake.homeModules or { }) ? default) && (emacsFlake.homeManagerModules or { }) ? default)
-        emacsFlake.homeManagerModules.default;
+    additiveFlakes =
+      (lib.optional (emacsFlake != null) emacsFlake)
+      ++ flakes
+      ++ settingsFlakes;
 
-    emacsOverlays =
-      lib.optional (emacsFlake != null && (emacsFlake.overlays or { }) ? default)
-        emacsFlake.overlays.default;
+    flakeDarwinModules = lib.concatMap (f:
+      let
+        dm = f.darwinModules or {};
+        isInTreeDeckmacs = (inputs ? deckmacs) && (f.outPath or null) == (inputs.deckmacs.outPath or null) && hasInTreeDarwinEmacs;
+      in
+      lib.optionals (!isInTreeDeckmacs) (
+        lib.optional (dm ? default) dm.default
+        ++ lib.optional (!(dm ? default) && dm ? daemon) dm.daemon
+      )
+    ) additiveFlakes;
+
+    flakeHomeModules = lib.concatMap (f:
+      let
+        hm = f.homeModules or {};
+        hmm = f.homeManagerModules or {};
+      in
+      lib.optional (hm ? default) hm.default
+      ++ lib.optional (!(hm ? default) && hmm ? default) hmm.default
+    ) additiveFlakes;
+
+    flakeOverlays = lib.concatMap (f:
+      let ov = f.overlays or {};
+      in lib.optional (ov ? default) ov.default
+    ) additiveFlakes;
   in {
     darwinConfigurations."default" = nix-darwin.lib.darwinSystem {
-      specialArgs = { inherit inputs emacsFlake; } // extraSpecialArgs;
+      specialArgs = { inherit inputs emacsFlake additiveFlakes; } // extraSpecialArgs;
 
       modules = [
         {
           nixpkgs.hostPlatform = system;
-          nixpkgs.overlays = emacsOverlays;
+          nixpkgs.overlays = flakeOverlays;
         }
 
         # Framework
@@ -91,7 +118,7 @@
         adoptionModule
         { warnings = loader.secretWarnings; }
       ]
-      ++ emacsDarwinModules
+      ++ flakeDarwinModules
       # Org/user darwin modules
       ++ darwinModules
       # Filesystem-discovered identity modules (config.<org>.user.*)
@@ -108,13 +135,13 @@
             then "/home/${username}"
             else "/Users/${username}";
 
-          home-manager.extraSpecialArgs = { inherit inputs emacsFlake; } // extraSpecialArgs;
+          home-manager.extraSpecialArgs = { inherit inputs emacsFlake additiveFlakes; } // extraSpecialArgs;
           home-manager.users.${username} = { pkgs, ... }: {
             imports = [
               decknix.homeModules.default
               adoptionModule
             ]
-            ++ emacsHomeModules
+            ++ flakeHomeModules
             ++ homeModules
             # Identity modules — same options available in home-manager context
             ++ loader.modules.identity

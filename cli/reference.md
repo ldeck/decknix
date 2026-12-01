@@ -20,6 +20,7 @@ Commands:
   repos               Keep local clones fresh: fetch + fast-forward each repo's default branch
   hub                 Settings the decknix-hub daemon reads at runtime (no rebuild needed)
   secrets             Store credentials in the OS keychain (never inside ~/.config/decknix)
+  login               Check status of and perform logins across core and org tools
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1255,6 +1256,37 @@ Options:
 
       --dry-run
           Report what would move without writing or deleting anything
+
+  -h, --help
+          Print help
+```
+
+## `decknix login`
+
+```text
+Check status of and perform logins across core and org tools
+
+Usage: decknix login [OPTIONS] [TARGETS]...
+
+Arguments:
+  [TARGETS]...
+          Specific login target(s) to check or authenticate (e.g. `gcloud`, `kargo-au`). When omitted (and neither --expired nor --all is given), shows status for all targets
+
+Options:
+  -s, --status
+          Check login status only without running interactive login commands
+
+  -e, --expired
+          Run interactive login for all currently expired / signed-out targets
+
+  -a, --all
+          Run interactive login for all matching targets
+
+      --org <ORG>
+          Filter targets by organisation name (e.g. `core` or `example-org`)
+
+      --json
+          Output status in JSON format
 
   -h, --help
           Print help
