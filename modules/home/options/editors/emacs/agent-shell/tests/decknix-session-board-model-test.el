@@ -269,5 +269,32 @@ the author can do."
                '((mergeable . "MERGEABLE") (draft . :json-false))))
   (should-not (decknix-session-board-not-reviewable-p '((number . 1)))))
 
+(ert-deftest decknix-sb--kanban-regroups-into-four-columns-and-renders-cards ()
+  (let* ((groups (decknix-sb-test--groups))
+         (cols (decknix-session-board-kanban-group groups))
+         (rendered (decknix-session-board-render-kanban
+                    groups
+                    (lambda (r) (equal "*C: human*" (plist-get r :buffer)))
+                    100)))
+    (should (equal '(needs-you working ready cleanup)
+                   (mapcar #'car cols)))
+    ;; `*C: human*' is asking in human-review -> needs-you
+    (should (equal '("*C: human*")
+                   (mapcar (lambda (r) (plist-get r :buffer))
+                           (alist-get 'needs-you cols))))
+    ;; `*C: mine*' is working in wip -> working
+    (should (equal '("*C: mine*")
+                   (mapcar (lambda (r) (plist-get r :buffer))
+                           (alist-get 'working cols))))
+    ;; `*C: bot*' is ready in bot-review -> ready
+    (should (equal '("*C: bot*")
+                   (mapcar (lambda (r) (plist-get r :buffer))
+                           (alist-get 'ready cols))))
+    ;; `*C: notmine*' and `*C: orphan*' are in cleanup lanes -> cleanup
+    (should (= 2 (length (alist-get 'cleanup cols))))
+    (dolist (want '("Needs You (1)" "Working (1)" "Ready (1)" "Cleanup (2)"
+                    "*● widget#100" "◐ C: mine" "○ widget#200"))
+      (should (string-match-p (regexp-quote want) rendered)))))
+
 (provide 'decknix-session-board-model-test)
 ;;; decknix-session-board-model-test.el ends here

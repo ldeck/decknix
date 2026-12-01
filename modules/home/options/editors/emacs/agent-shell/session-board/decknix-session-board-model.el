@@ -256,5 +256,118 @@ action itself works on any lane, because the user may well want to end a
 real review too."
   (and (memq (plist-get row :lane) (decknix-session-board-killable-lanes)) t))
 
+;; --- Kanban column layout (#149) --------------------------------------
+
+(defconst decknix-session-board-kanban-columns
+  '(needs-you working ready cleanup)
+  "Kanban swimlane columns in left-to-right order.")
+
+(defconst decknix-session-board-kanban-titles
+  '((needs-you . "Needs You")
+    (working   . "Working")
+    (ready     . "Ready")
+    (cleanup   . "Cleanup"))
+  "Display titles for Kanban columns.")
+
+(defun decknix-session-board-kanban-title (col)
+  "Return display title for Kanban column COL.  Pure."
+  (or (alist-get col decknix-session-board-kanban-titles) (format "%s" col)))
+
+(defun decknix-session-board-kanban-column-of (row)
+  "Classify board ROW into a Kanban column symbol.
+Returns `needs-you', `working', `ready', or `cleanup'.  Pure."
+  (let ((state (plist-get row :state)))
+    (cond
+     ((or (decknix-session-board-killable-p row)
+          (equal state "closing"))
+      'cleanup)
+     ((member state '("netfail" "waiting" "asking"))
+      'needs-you)
+     ((equal state "working")
+      'working)
+     (t 'ready))))
+
+(defun decknix-session-board-kanban-group (groups)
+  "Regroup `(LANE . ROWS)' GROUPS into 4 Kanban columns `((COL . ROWS) ...)'.
+Pure.  Every column in `decknix-session-board-kanban-columns' is present
+so the 4-column grid stays aligned."
+  (let ((by-col (make-hash-table :test 'eq))
+        (all-rows (apply #'append (mapcar #'cdr groups))))
+    (dolist (row all-rows)
+      (let ((col (decknix-session-board-kanban-column-of row)))
+        (puthash col (cons row (gethash col by-col)) by-col)))
+    (mapcar (lambda (col)
+              (cons col (decknix-session-board-sort-rows
+                         (nreverse (gethash col by-col)))))
+            decknix-session-board-kanban-columns)))
+
+(defun decknix-session-board-kanban-card (row marked-p col-width)
+  "Format ROW as a single Kanban card cell of exact width COL-WIDTH.  Pure."
+  (if (null row)
+      (make-string col-width ?\s)
+    (let* ((state (plist-get row :state))
+           (prs (plist-get row :prs))
+           (name (if prs
+                     (string-join prs ",")
+                   (decknix-session-board-short-name (plist-get row :buffer))))
+           (room (max 1 (- col-width 4)))
+           (trunc (if (> (string-width name) room)
+                      (concat (truncate-string-to-width name (max 1 (1- room))) "…")
+                    name))
+           (cell (format "%s%s %s"
+                         (if marked-p "*" " ")
+                         (decknix-session-board-state-glyph state)
+                         trunc))
+           (pad (max 0 (- col-width (string-width cell))))
+           (padded (concat cell (make-string pad ?\s)))
+           (face (cond (marked-p 'highlight)
+                       ((decknix-session-board-killable-p row) 'font-lock-comment-face)
+                       ((member state '("netfail" "waiting" "asking")) 'warning)
+                       (t 'default))))
+      (propertize padded
+                  'face face
+                  'decknix-session-board-row row))))
+
+(defun decknix-session-board-render-kanban (groups marked-pred total-width)
+  "Render GROUPS as a 4-column Kanban board across TOTAL-WIDTH.  Pure.
+MARKED-PRED is a function `(ROW) -> BOOL'."
+  (let* ((cols (decknix-session-board-kanban-group groups))
+         (ncols (length cols))
+         (col-w (max 20 (/ (- (max 88 total-width) (* 3 (1- ncols))) ncols)))
+         (headers
+          (mapcar (lambda (c)
+                    (let* ((title (format " %s (%d)"
+                                          (decknix-session-board-kanban-title (car c))
+                                          (length (cdr c))))
+                           (trunc (truncate-string-to-width title col-w nil ?\s)))
+                      (propertize trunc 'face
+                                  (if (eq (car c) 'cleanup)
+                                      'warning
+                                    'font-lock-function-name-face))))
+                  cols))
+         (sep-row
+          (propertize
+           (string-join (make-list ncols (make-string col-w ?─)) "─┼─")
+           'face 'font-lock-comment-face))
+         (max-len (apply #'max 0 (mapcar (lambda (c) (length (cdr c))) cols)))
+         (body-lines nil))
+    (dotimes (i max-len)
+      (let ((cells
+             (mapcar (lambda (c)
+                       (let ((row (nth i (cdr c))))
+                         (decknix-session-board-kanban-card
+                          row (and row marked-pred (funcall marked-pred row)) col-w)))
+                     cols)))
+        (push (string-join cells (propertize " │ " 'face 'font-lock-comment-face))
+              body-lines)))
+    (concat "\n"
+            (string-join headers (propertize " │ " 'face 'font-lock-comment-face))
+            "\n"
+            sep-row
+            "\n"
+            (if (null body-lines)
+                (propertize " (no live sessions)\n" 'face 'font-lock-comment-face)
+              (concat (string-join (nreverse body-lines) "\n") "\n")))))
+
 (provide 'decknix-session-board-model)
 ;;; decknix-session-board-model.el ends here

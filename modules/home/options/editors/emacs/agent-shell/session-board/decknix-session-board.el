@@ -46,6 +46,13 @@ Review Board does with its `%-28s' columns."
   :type 'integer
   :group 'decknix)
 
+(defcustom decknix-session-board-layout 'list
+  "Layout mode for `*deckmacs: Session Board*': `list' or `kanban' (#149).
+Toggled interactively with `v' (`decknix-session-board-toggle-layout')."
+  :type '(choice (const :tag "Grouped list" list)
+                 (const :tag "Kanban columns" kanban))
+  :group 'decknix)
+
 (defvar decknix-session-board--marks nil
   "Hash of marked row keys, or nil before first use.")
 
@@ -165,8 +172,8 @@ already confirmed."
           (let ((n (decknix-session-lifecycle-quit bufs t)))
             (when (get-buffer "*decknix: obsolete sessions*")
               (kill-buffer "*decknix: obsolete sessions*"))
-            (when (get-buffer decknix-session-board-buffer)
-              (with-current-buffer decknix-session-board-buffer
+            (when (get-buffer decknix-session-board-buffer-name)
+              (with-current-buffer decknix-session-board-buffer-name
                 (ignore-errors (decknix-session-board-refresh))))
             (when (fboundp 'agent-shell-workspace-sidebar-refresh)
               (ignore-errors (agent-shell-workspace-sidebar-refresh)))
@@ -176,43 +183,56 @@ already confirmed."
 ;; --- render -----------------------------------------------------------
 
 (defun decknix-session-board--render ()
-  "Redraw the board from current data, preserving point by line."
+  "Redraw the board from current data, preserving point."
   (let ((inhibit-read-only t)
+        (pos (point))
         (line (line-number-at-pos))
+        (win-w (max 40 (1- (window-width))))
         (width (min decknix-session-board-width
                     (max 40 (1- (window-width))))))
     (setq decknix-session-board--groups (decknix-session-board--compute))
     (erase-buffer)
     (let ((summary (decknix-session-board-summary decknix-session-board--groups)))
-      (insert (propertize (format " Sessions: %s\n" (or summary "none live"))
+      (insert (propertize (format " Sessions [%s]: %s\n"
+                                  decknix-session-board-layout
+                                  (or summary "none live"))
                           'face 'font-lock-keyword-face))
-      (insert (propertize " m/u mark  M lane  C cleanup  k kill  D detach  RET jump  g refresh  ? help\n"
+      (insert (propertize " v layout  m/u mark  M lane  C cleanup  k kill  D detach  RET jump  g refresh  ? help\n"
                           'face 'font-lock-comment-face)))
-    (dolist (group decknix-session-board--groups)
-      (let ((lane (car group)) (rows (cdr group)))
-        (insert "\n")
-        (insert (propertize (decknix-session-board-lane-header lane rows width)
-                           'face (if (memq lane (decknix-session-board-killable-lanes))
-                                     'warning 'font-lock-function-name-face))
-                "\n")
-        (dolist (row rows)
-          (let ((marked (gethash (decknix-session-board-row-key row)
-                                 (decknix-session-board--marks-table))))
-            (insert (propertize
-                     (decknix-session-board-row-label row marked width)
-                     'face (cond (marked 'highlight)
-                                 ((decknix-session-board-killable-p row)
-                                  'font-lock-comment-face)
-                                 (t 'default))
-                     'decknix-session-board-row row)
-                    "\n")))))
-    (goto-char (point-min))
-    (forward-line (1- line))
+    (if (eq decknix-session-board-layout 'kanban)
+        (let ((marks (decknix-session-board--marks-table)))
+          (insert (decknix-session-board-render-kanban
+                   decknix-session-board--groups
+                   (lambda (r) (gethash (decknix-session-board-row-key r) marks))
+                   (max 96 win-w))))
+      (dolist (group decknix-session-board--groups)
+        (let ((lane (car group)) (rows (cdr group)))
+          (insert "\n")
+          (insert (propertize (decknix-session-board-lane-header lane rows width)
+                              'face (if (memq lane (decknix-session-board-killable-lanes))
+                                        'warning 'font-lock-function-name-face))
+                  "\n")
+          (dolist (row rows)
+            (let ((marked (gethash (decknix-session-board-row-key row)
+                                   (decknix-session-board--marks-table))))
+              (insert (propertize
+                       (decknix-session-board-row-label row marked width)
+                       'face (cond (marked 'highlight)
+                                   ((decknix-session-board-killable-p row)
+                                    'font-lock-comment-face)
+                                   (t 'default))
+                       'decknix-session-board-row row)
+                      "\n"))))))
+    (if (eq decknix-session-board-layout 'kanban)
+        (goto-char (min pos (point-max)))
+      (goto-char (point-min))
+      (forward-line (1- line)))
     (set-buffer-modified-p nil)))
 
 (defun decknix-session-board--row-at-point ()
-  "Return the row on the current line, or nil."
-  (get-text-property (line-beginning-position) 'decknix-session-board-row))
+  "Return the row at point (Kanban cell or list line), or nil."
+  (or (get-text-property (point) 'decknix-session-board-row)
+      (get-text-property (line-beginning-position) 'decknix-session-board-row)))
 
 (defun decknix-session-board--all-rows ()
   "Return every rendered row."
@@ -235,18 +255,47 @@ because the cursor happened to move after marking."
 ;; --- commands ---------------------------------------------------------
 
 (defun decknix-session-board-next ()
-  "Move to the next session row."
+  "Move to the next session row or Kanban card."
   (interactive)
-  (forward-line 1)
-  (while (and (not (eobp)) (not (decknix-session-board--row-at-point)))
-    (forward-line 1)))
+  (if (eq decknix-session-board-layout 'kanban)
+      (let ((cur (get-text-property (point) 'decknix-session-board-row))
+            (pos (point)))
+        (while (and (< pos (point-max))
+                    (let ((r (get-text-property pos 'decknix-session-board-row)))
+                      (or (null r) (eq r cur))))
+          (setq pos (1+ pos)))
+        (when (get-text-property pos 'decknix-session-board-row)
+          (goto-char pos)))
+    (forward-line 1)
+    (while (and (not (eobp)) (not (decknix-session-board--row-at-point)))
+      (forward-line 1))))
 
 (defun decknix-session-board-prev ()
-  "Move to the previous session row."
+  "Move to the previous session row or Kanban card."
   (interactive)
-  (forward-line -1)
-  (while (and (not (bobp)) (not (decknix-session-board--row-at-point)))
-    (forward-line -1)))
+  (if (eq decknix-session-board-layout 'kanban)
+      (let ((cur (get-text-property (point) 'decknix-session-board-row))
+            (pos (point)))
+        (while (and (> pos (point-min))
+                    (let ((r (get-text-property pos 'decknix-session-board-row)))
+                      (or (null r) (eq r cur))))
+          (setq pos (1- pos)))
+        (when-let ((target (get-text-property pos 'decknix-session-board-row)))
+          (while (and (> pos (point-min))
+                      (eq target (get-text-property (1- pos) 'decknix-session-board-row)))
+            (setq pos (1- pos)))
+          (goto-char pos)))
+    (forward-line -1)
+    (while (and (not (bobp)) (not (decknix-session-board--row-at-point)))
+      (forward-line -1))))
+
+(defun decknix-session-board-toggle-layout ()
+  "Toggle between grouped `list' and `kanban' column layout (#149)."
+  (interactive)
+  (setq decknix-session-board-layout
+        (if (eq decknix-session-board-layout 'kanban) 'list 'kanban))
+  (decknix-session-board--render)
+  (message "Session Board layout: %s" decknix-session-board-layout))
 
 (defun decknix-session-board-mark ()
   "Mark the row at point and move on."
@@ -379,6 +428,7 @@ there for half a lifecycle."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "n") #'decknix-session-board-next)
     (define-key map (kbd "p") #'decknix-session-board-prev)
+    (define-key map (kbd "v") #'decknix-session-board-toggle-layout)
     (define-key map (kbd "TAB") #'decknix-session-board-next)
     (define-key map (kbd "<backtab>") #'decknix-session-board-prev)
     (define-key map (kbd "RET") #'decknix-session-board-jump)
