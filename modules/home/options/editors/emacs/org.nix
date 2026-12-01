@@ -96,7 +96,21 @@ in
           ;; Ensure tables use a monospace font for proper column alignment
           (add-hook 'org-mode-hook
                     (lambda ()
-                      (face-remap-add-relative 'org-table :family "Menlo"))))
+                      (face-remap-add-relative 'org-table :family "Menlo")
+                      ;; Suppress `windmove-mode-map' in Org buffers so Org's
+                      ;; native `S-<arrow>' bindings (TODO states, timestamps,
+                      ;; priorities, tables) are not shadowed by the minor mode.
+                      (setq-local minor-mode-overriding-map-alist
+                                  (cons (cons 'windmove-mode (make-sparse-keymap))
+                                        (assq-delete-all 'windmove-mode
+                                                         (copy-sequence minor-mode-overriding-map-alist))))))
+
+          ;; When `S-<arrow>' is pressed in `org-mode' outside a heading,
+          ;; timestamp, or table, fall back to `windmove' directional movement.
+          (add-hook 'org-shiftup-final-hook    (lambda () (ignore-errors (windmove-up))))
+          (add-hook 'org-shiftdown-final-hook  (lambda () (ignore-errors (windmove-down))))
+          (add-hook 'org-shiftleft-final-hook  (lambda () (ignore-errors (windmove-left))))
+          (add-hook 'org-shiftright-final-hook (lambda () (ignore-errors (windmove-right)))))
 
       '' + optionalString cfg.presentation.enable ''
 

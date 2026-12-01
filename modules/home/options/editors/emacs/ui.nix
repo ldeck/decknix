@@ -267,6 +267,16 @@ in
         ;; Center frame on startup
         (add-hook 'emacs-startup-hook #'decknix-center-frame)
         ''}
+        ;; == Windmove: Shift+Arrow directional window navigation ==
+        ;; Populates `windmove-mode-map' with `S-<left>', `S-<right>', `S-<up>',
+        ;; and `S-<down>' and enables `windmove-mode' globally (including in
+        ;; `agent-shell-mode' buffers).  In `org-mode', the minor-mode map is
+        ;; suppressed buffer-locally (`org.nix') so Org's own `S-<arrow>'
+        ;; bindings take precedence on headings/timestamps/tables while falling
+        ;; back to `windmove' via `org-shift*-final-hook'.
+        (require 'windmove)
+        (windmove-default-keybindings)
+
         ;; == Which-key: Show available keybindings ==
         (which-key-mode 1)
         (setq which-key-idle-delay 0.3
