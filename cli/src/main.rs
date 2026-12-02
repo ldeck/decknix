@@ -19,6 +19,7 @@ mod emacs_cycle;
 mod hub_settings;
 mod login;
 mod onboarding;
+mod brew;
 mod secrets;
 
 // 1. Static Core Commands
@@ -105,6 +106,11 @@ enum Commands {
     Uninstall(onboarding::UninstallArgs),
     /// Verify decknix health or scan for leftover artifacts (--leftovers)
     Doctor(onboarding::DoctorArgs),
+    /// Read-only Homebrew audit helper (classifies leaves and casks as duplicate, migratable, or keep)
+    Brew {
+        #[command(subcommand)]
+        action: brew::BrewAction,
+    },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
         /// Actually perform the copies and commits
@@ -2424,6 +2430,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Doctor(args)) => {
             let code = onboarding::run_doctor(args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Brew { action }) => {
+            let code = brew::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }

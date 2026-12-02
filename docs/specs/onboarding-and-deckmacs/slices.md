@@ -120,8 +120,9 @@ Dependency summary:
 - Acceptance: overlay evaluates at tiers 1, 2, 3 without deckmacs; the reference machine (all components on) is unchanged; installer plan lists overlay components and declared secrets.
 - Verify: eval fixtures per tier in overlay CI or flake checks; reference build comparison.
 
-## 11. Homebrew audit helper
+## 11. Homebrew audit helper ✓
 
+- Status: **Completed** (`decknix brew audit [--json]` implemented in `cli/src/brew.rs` with curated formula/cask mapping, active Nix profile/app duplicate detection, and unit tests asserting stable classification and zero mutating `brew` invocations).
 - Repo: decknix. External: none. Decision 4 (audit only).
 - Depends on: 3 (shares the plan rendering).
 - Change: `decknix brew audit` (read-only) classifying brew leaves and casks as duplicate, migratable (with the decknix option or package), or keep; curated mapping file plus nixpkgs and nix-casks lookups; prints but never runs `brew uninstall`.

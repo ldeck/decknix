@@ -25,6 +25,7 @@ Commands:
   adopt               Adopt or remove a tier or component in ~/.config/decknix/adoption.toml
   uninstall           Uninstall a tier, component, or the full decknix system
   doctor              Verify decknix health or scan for leftover artifacts (--leftovers)
+  brew                Read-only Homebrew audit helper (classifies leaves and casks as duplicate, migratable, or keep)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1430,6 +1431,36 @@ Options:
 
       --json
           Output results in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix brew`
+
+```text
+Read-only Homebrew audit helper (classifies leaves and casks as duplicate, migratable, or keep)
+
+Usage: decknix brew <COMMAND>
+
+Commands:
+  audit  Read-only audit of Homebrew leaves and casks (classifies duplicate, migratable, keep)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix brew audit`
+
+```text
+Read-only audit of Homebrew leaves and casks (classifies duplicate, migratable, keep)
+
+Usage: decknix brew audit [OPTIONS]
+
+Options:
+      --json
+          Output the audit report in JSON format
 
   -h, --help
           Print help
