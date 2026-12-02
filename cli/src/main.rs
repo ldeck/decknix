@@ -1122,6 +1122,33 @@ fn emacs_status() -> EmacsStatus {
     }
 }
 
+/// Run registered post-switch hooks from `~/.config/decknix/post-switch-hooks.json`.
+/// Falls back to `report_emacs_switch_status()` if `deckmacs-post-switch` is not
+/// registered yet.
+fn run_post_switch_hooks() {
+    let hooks_path = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".config/decknix/post-switch-hooks.json");
+    let mut ran_deckmacs = false;
+    if let Ok(content) = fs::read_to_string(&hooks_path) {
+        if let Ok(hooks) = serde_json::from_str::<ExtensionMap>(&content) {
+            let mut keys: Vec<&String> = hooks.keys().collect();
+            keys.sort();
+            for key in keys {
+                if key == "deckmacs-post-switch" {
+                    ran_deckmacs = true;
+                }
+                if let Some(ext) = hooks.get(key) {
+                    let _ = Command::new(&ext.command).status();
+                }
+            }
+        }
+    }
+    if !ran_deckmacs {
+        report_emacs_switch_status();
+    }
+}
+
 /// Report daemon status after activation (or a no-op switch). This is diagnostic
 /// only: never kill a daemon holding active agent sessions just to load Elisp.
 fn report_emacs_switch_status() {
@@ -1569,7 +1596,7 @@ fn run_switch(
                         println!("   {}", new_path.display());
                         verify_launch_agents();
                         if !cycling {
-                            report_emacs_switch_status();
+                            run_post_switch_hooks();
                         }
                         return Ok(emacs_cycle::SwitchOutcome::UpToDate);
                     }
@@ -1631,7 +1658,7 @@ fn run_switch(
         let agents_after = snapshot_launch_agents();
         restart_changed_agents(&agents_before, &agents_after, cycling);
         if !cycling {
-            report_emacs_switch_status();
+            run_post_switch_hooks();
         }
     }
     Ok(emacs_cycle::SwitchOutcome::Switched)

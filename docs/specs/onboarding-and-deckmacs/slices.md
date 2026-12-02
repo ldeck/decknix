@@ -100,8 +100,9 @@ Dependency summary:
 - Acceptance: the distribution builds and starts with every package off; each package builds with only its declared dependencies on the load path; the reference config (all packages on) is unchanged in behaviour.
 - Verify: `nix flake check` in deckmacs; a standalone `emacs -Q --batch` load of the distribution with no packages; full system build of the reference config.
 
-## 9. Rename `decknix-` to `deckmacs-` with aliases, and state migration
+## 9. Rename `decknix-` to `deckmacs-` with aliases, and state migration ✓
 
+- Status: **Completed** (hot-reload matches both `decknix-` and `deckmacs-` prefixes; `decknix.cli.postSwitchHooks` registers `deckmacs-post-switch`; `scripts/generate-deckmacs-compat.py` generates `scripts/rename-map.json` and `deckmacs-compat.el` bridging 1,057 functions, 516 variables, 23 faces, and 194 features; `programs.deckmacs.*` and `services.deckmacs.*` option aliases wired; `deckmacs-state.el` implements `deckmacs-config-directory`, `deckmacs-state-directory`, `deckmacs-resolve-config-file` fallback, and idempotent `deckmacs-migrate-state` with dry-run).
 - Repo: deckmacs, decknix (CLI hook), overlay (coupled Elisp). External: push deckmacs. Decision 8 (aliases and old state paths kept for two releases).
 - Depends on: 8.
 - Change, in order inside the slice: (a) hot-reload matches both prefixes (`deckmacs.nix:112,146`) and the CLI post-switch reload becomes a hook registered via `extensions.json` (removes `cli/src/main.rs:1015-1116` and `modules/darwin/emacs.nix:151` knowledge of deckmacs symbols); (b) generated rename map and alias file (public symbols get obsolete aliases, faces get `face-alias`, old feature names get shim files, private symbols renamed plainly); integration code grouped under `deckmacs-decknix-*`; (c) Nix options to `programs.deckmacs.*` with `mkRenamedOptionModule`; (d) `deckmacs-config-directory` and `deckmacs-state-directory`, move-with-marker migration and fallback reads for Emacs-only files, `deckmacs-migrate-state` dry-run; shared files untouched; (e) overlay Elisp and option references updated in the same coupled change.

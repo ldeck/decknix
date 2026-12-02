@@ -5,6 +5,7 @@ with lib;
 let
   cfg = config.decknix.cli.extensions;
   loginsCfg = config.decknix.cli.logins;
+  postSwitchCfg = config.decknix.cli.postSwitchHooks;
 
   # Type definition for extensions
   extensionType = types.submodule {
@@ -140,6 +141,16 @@ in {
     '';
   };
 
+  options.decknix.cli.postSwitchHooks = mkOption {
+    type = types.attrsOf extensionType;
+    default = {};
+    description = ''
+      Hooks executed by `decknix switch` after activation completes.
+      Allows external flakes (such as `deckmacs`) to register post-switch status
+      or reload checks without hardcoding them in the `decknix` CLI.
+    '';
+  };
+
   config = mkMerge [
     {
       decknix.cli.logins = {
@@ -172,6 +183,12 @@ in {
     (mkIf (loginsCfg != {}) {
       home.file.".config/decknix/logins.json".text = builtins.toJSON (
         mapAttrs (n: v: { inherit (v) org description check login; }) loginsCfg
+      );
+    })
+
+    (mkIf (postSwitchCfg != {}) {
+      home.file.".config/decknix/post-switch-hooks.json".text = builtins.toJSON (
+        mapAttrs (n: v: { inherit (v) description command; }) postSwitchCfg
       );
     })
   ];
