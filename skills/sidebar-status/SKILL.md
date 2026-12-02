@@ -94,7 +94,8 @@ In `WIP`, open PRs render a 2-character status glyph (`<primary><modifier>`):
 - Modifier:
   - `⚡`: Merge conflict (`mergeable == "CONFLICTING"`)
   - `✗`: Changes requested (`review_decision == "CHANGES_REQUESTED"`)
-  - `✓`: Approved (`review_decision == "APPROVED"` or `approvers` non-empty)
+  - `✓` (green): Approved by a reviewer with merge/CODEOWNERS authority (`review_decision == "APPROVED"` and `merge_state != "BLOCKED"`)
+  - `✓` (yellow): Approved by a colleague (`approvers` non-empty), but a required CODEOWNERS review is still missing (`review_decision == "REVIEW_REQUIRED"`) or merging remains blocked (`merge_state == "BLOCKED"`)
   - `↩`: Unresolved review threads (`unresolved_total > 0`) or unaddressed human comment (`human_said_something == true`)
 
 ```bash
