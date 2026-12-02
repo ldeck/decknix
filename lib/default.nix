@@ -368,5 +368,7 @@
     };
     inherit allDirs configDir secretWarnings;
   };
+
+  contract = builtins.fromJSON (builtins.readFile ../cli/decknix-contract.json);
 }
 

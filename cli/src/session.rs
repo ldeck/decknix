@@ -2951,4 +2951,32 @@ mod tests {
         assert_eq!(select_providers("auggie").unwrap().len(), 1);
         assert!(select_providers("bogus").is_err());
     }
+
+    #[test]
+    fn contract_constants_match_rust_session_implementation() {
+        let raw = include_str!("../decknix-contract.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid contract JSON");
+        let ver = v["contractVersion"].as_str().expect("contractVersion string");
+        assert!(
+            ver.starts_with("1."),
+            "expected contractVersion 1.x, got {}",
+            ver
+        );
+        assert_eq!(
+            v["constants"]["convKeyCanonicalLength"].as_u64(),
+            Some(CONV_KEY_CANONICAL_LEN as u64)
+        );
+        assert_eq!(
+            v["constants"]["canonicalKeyVersion"].as_i64(),
+            Some(CONV_KEY_VERSION)
+        );
+        assert_eq!(
+            v["constants"]["auggieScanCap"].as_u64(),
+            Some(AUGGIE_SCAN_CAP as u64)
+        );
+        assert_eq!(
+            v["paths"]["agentSessions"].as_str(),
+            Some("~/.config/decknix/agent-sessions.json")
+        );
+    }
 }

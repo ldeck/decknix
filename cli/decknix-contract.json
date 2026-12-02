@@ -1,0 +1,37 @@
+{
+  "contractVersion": "1.0.0",
+  "constants": {
+    "convKeyCanonicalLength": 200,
+    "convKeyHexLength": 16,
+    "canonicalKeyVersion": 1,
+    "auggieScanCap": 400
+  },
+  "paths": {
+    "agentSessions": "~/.config/decknix/agent-sessions.json",
+    "repoSync": "~/.config/decknix/repo-sync.json",
+    "hubDir": "~/.config/decknix/hub",
+    "hubFiles": [
+      "github-wip.json",
+      "github-reviews.json",
+      "github-issues.json",
+      "jira-tasks.json",
+      "task-chores.json",
+      "teamcity-builds.json",
+      "teamcity-deploys.json",
+      "kargo-stages.json",
+      "token-quotas.json",
+      "meta.json",
+      "worktrees.el"
+    ],
+    "boardsDir": "~/.config/decknix/boards",
+    "agentSocketsDir": "$XDG_STATE_HOME/decknix/agent-sockets"
+  },
+  "cliJsonCommands": [
+    "decknix session list --json",
+    "decknix session restore",
+    "decknix repos list --json",
+    "decknix repos sync",
+    "decknix wt audit --json",
+    "decknix wt refresh"
+  ]
+}

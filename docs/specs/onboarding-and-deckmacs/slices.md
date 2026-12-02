@@ -145,16 +145,18 @@ Dependency summary:
 - Acceptance: every tier has a quickstart that a VM run (slice 12) follows verbatim; link check green across both books.
 - Verify: CI; a reviewer reads the tier 0 and tier 1 quickstarts against a slice 12 run.
 
-## 14. Simple default Emacs and optional deckmacs
+## 14. Simple default Emacs and optional deckmacs ✓
 
+- Status: **Completed** (`decknix.editors.emacs.flavour = none | basic | deckmacs | custom` implemented in `modules/home/options/editors/profiles.nix`, defaulting to `basic` for Tiers 1–3 and `deckmacs` for Tier 4+; verified by `checks.<system>.adoption-tiers`).
 - Repo: decknix, template. External: none. Decision 2 (`basic` is the default; tier 4 adds deckmacs).
 - Depends on: 7, 9.
 - Change: `decknix.editors.emacs.flavour = none | basic | deckmacs | custom`; `basic` module in decknix; decknix drops its hard `deckmacs` input; the generated user flake adds the deckmacs input only for tier 4 or 5; existing installs keep deckmacs via their adoption file.
 - Acceptance: tier 1 to 3 builds fetch no deckmacs source; reference machine unchanged; switching flavour up and down is clean.
 - Verify: build fixtures; `nix flake metadata` of a tier 1 user flake shows no deckmacs.
 
-## 15. Integration contract hardening
+## 15. Integration contract hardening ✓
 
+- Status: **Completed** (`cli/decknix-contract.json` and `contract/decknix-contract.json` exported via `lib.contract` in both flakes; build-time contract tests added in Rust (`session.rs`) and Elisp (`deckmacs-state.el` / `deckmacs-state-test.el`); `programs.deckmacs.integrations.decknix.{enable,sessions,hub,broker,repoSync,worktrees}` toggles added in `deckmacs/modules/home/default.nix`).
 - Repo: decknix and deckmacs. External: push both. Decision 9 (semver contract, checked in both builds).
 - Depends on: 9, 14.
 - Change: published contract doc and JSON schemas for shared files and CLI `--json` outputs; generated `decknix-contract.json` with the shared constants; contract tests in both repos; deckmacs integration toggles default on only when the decknix CLI is present.
