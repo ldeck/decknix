@@ -30,7 +30,7 @@
     # Optional external Emacs distribution flake (`inputs.deckmacs` or
     # `inputs.emacs-flake`). Auto-imports its darwinModules, homeModules /
     # homeManagerModules, overlays.default, and packages.<system>.default.
-    emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or null),
+    emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or ((inputs.decknix.inputs or {}).deckmacs or null)),
     # Additive external flakes (editors, IDEs, platforms, org overlays, tools).
     # Each flake's `darwinModules.default` (or `daemon`), `homeModules.default`
     # (or `homeManagerModules.default`), and `overlays.default` are composed

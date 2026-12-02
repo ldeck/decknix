@@ -1,8 +1,9 @@
-{ config, lib, pkgs, inputs ? { }, emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or null), ... }:
+{ config, lib, pkgs, inputs ? { }, emacsFlake ? (inputs.emacs-flake or inputs.deckmacs or ((inputs.decknix.inputs or {}).deckmacs or null)), ... }:
 
 with lib;
 
 let
+  hasDeckmacs = (emacsFlake != null) && !(inputs ? emacs-flake);
   # Vim profile tiers
   vimProfile = config.decknix.editors.vim.profile;
 
@@ -60,9 +61,9 @@ in {
       type = types.enum [ "none" "basic" "deckmacs" "custom" ];
       default =
         if config.decknix.editors.emacs.profile == "custom" || (inputs ? emacs-flake) then "custom"
-        else if (inputs ? deckmacs) || config.decknix.adoption.components.emacs.enable then "deckmacs"
+        else if config.decknix.adoption.components.emacs.enable then "deckmacs"
         else "basic";
-      defaultText = literalExpression ''if inputs ? emacs-flake then "custom" else if inputs ? deckmacs || config.decknix.adoption.components.emacs.enable then "deckmacs" else "basic"'';
+      defaultText = literalExpression ''if inputs ? emacs-flake then "custom" else if config.decknix.adoption.components.emacs.enable then "deckmacs" else "basic"'';
       description = ''
         Which Emacs distribution flavour to configure:
 
@@ -167,15 +168,15 @@ in {
     })
 
     # --- Emacs flavour & tiering ---
-    (mkIf (emacsFlavour == "none") {
+    (mkIf (emacsFlavour == "none") ({
       programs.emacs.enable = mkDefault false;
+    } // optionalAttrs hasDeckmacs {
       programs.emacs.decknix.enable = mkDefault false;
-    })
+    }))
     (mkIf (emacsFlavour == "basic") {
       programs.emacs = {
         enable = mkDefault true;
         package = mkDefault emacsCfg.package;
-        decknix.enable = mkDefault false;
         extraPackages = epkgs: (with epkgs; [
           modus-themes
           exec-path-from-shell
@@ -215,15 +216,18 @@ in {
           (when (require 'which-key nil t) (which-key-mode 1))
           ${emacsCfg.extraConfig}
         '';
+      } // optionalAttrs hasDeckmacs {
+        decknix.enable = mkDefault false;
       };
     })
     (mkIf (emacsFlavour == "custom" || emacsProfile == "custom") {
       programs.emacs = {
         enable = mkDefault true;
         package = mkDefault emacsCfg.package;
-        decknix.enable = mkDefault false;
         extraPackages = emacsCfg.extraPackages;
         extraConfig = mkIf (emacsCfg.extraConfig != "") emacsCfg.extraConfig;
+      } // optionalAttrs hasDeckmacs {
+        decknix.enable = mkDefault false;
       };
       home.file = mkIf (emacsCfg.configSource != null) {
         "${emacsCfg.configTarget}" = {
@@ -232,7 +236,7 @@ in {
         };
       };
     })
-    (mkIf (emacsFlavour == "deckmacs" && emacsProfile != "custom") {
+    (mkIf (emacsFlavour == "deckmacs" && emacsProfile != "custom") (optionalAttrs hasDeckmacs {
       programs.emacs.decknix.enable             = mkDefault true;
       programs.emacs.decknix.completion.enable  = mkDefault (emacsEnabled "completion");
       programs.emacs.decknix.editing.enable     = mkDefault (emacsEnabled "editing");
@@ -248,7 +252,7 @@ in {
       programs.emacs.decknix.org.enable         = mkDefault (emacsEnabled "org");
       programs.emacs.decknix.http.enable        = mkDefault (emacsEnabled "http");
       programs.emacs.decknix.agentShell.enable  = mkDefault (emacsEnabled "agentShell");
-    })
+    }))
   ];
 }
 

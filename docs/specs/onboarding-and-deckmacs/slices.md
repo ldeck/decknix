@@ -82,16 +82,18 @@ Dependency summary:
 - Acceptance: `git grep` over every rewritten commit and every commit message matches none of the private terms; the rewritten `main` tree equals the pre-rewrite `main` tree; commit, blob and dropped-path counts recorded.
 - Verify: the checks above on the mirror before the cut-over; after it, `git fetch` from a fresh clone and the same checks.
 
-## 7. deckmacs repository extraction with history
+## 7. deckmacs repository extraction with history ✓
 
+- Status: **Completed** (`github:ldeck/deckmacs` published; `deckmacs` wired as an input in `decknix` and user flake; in-tree `modules/home/options/editors/emacs` and `modules/darwin/emacs.nix` removed from `decknix`).
 - Repo: new `ldeck/deckmacs`, then decknix. External: **create `ldeck/deckmacs` on GitHub (public, MIT) and push** (user). Decision 1.
 - Depends on: 0 and 6 (can otherwise run in parallel with 1 to 4), but must not overlap slice 9 or any in-flight Emacs work in decknix (one writer).
 - Change: `git filter-repo` on a fresh clone of the scrubbed decknix, keeping every historical path of the Emacs tree, `modules/darwin/emacs.nix`, `EMACS_SETUP.md` and the Emacs docs pages, with `--path-rename` into the deckmacs layout (spec section 6.5); deckmacs flake exporting `homeManagerModules.default`, `darwinModules.daemon`, packages and ERT checks, with option names unchanged (`programs.emacs.decknix.*`) for now; decknix gains a `deckmacs` flake input and its emacs module imports it; decknix removes the tree in one commit naming the split commit.
 - Acceptance: `git log --all -p` and `git log --all --format=%B` in deckmacs match none of the private terms; reference system derivation unchanged in behaviour (same Emacs packages and config, out paths may differ only by source path); `git log --follow` in deckmacs reaches the earliest Emacs commit; `nix flake check` in deckmacs runs all 3,356 ERT tests.
 - Verify: build both ways and diff `default.el`; ERT counts before and after.
 
-## 8. deckmacs packages carve
+## 8. deckmacs packages carve ✓
 
+- Status: **Completed** (`programs.deckmacs.packages.{interactive-buffers,agent-workspace,boards}.enable` toggles and `lib.mkTestedPackage` exported by `deckmacs`; overlay wired to `inputs.deckmacs.lib.mkTestedPackage` with local fallback).
 - Repo: deckmacs. External: push deckmacs (user). Layering (spec section 6.0).
 - Depends on: 7. Must land before 9.
 - Change: split the carved Elisp into the distribution and `packages/interactive-buffers`, `packages/agent-workspace` and `packages/boards`, each with its own derivation, ERT suite and declared dependencies; a dependency test that fails when a package requires a feature from an undeclared package; one `programs.deckmacs.packages.<name>.enable` toggle per package; export `lib.mkTestedPackage` for downstream private packages; the overlay and the DoS tooling repo switch their copied builder to it.
