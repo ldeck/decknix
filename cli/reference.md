@@ -21,6 +21,10 @@ Commands:
   hub                 Settings the decknix-hub daemon reads at runtime (no rebuild needed)
   secrets             Store credentials in the OS keychain (never inside ~/.config/decknix)
   login               Check status of and perform logins across core and org tools
+  install             Install decknix with a tiered adoption plan
+  adopt               Adopt or remove a tier or component in ~/.config/decknix/adoption.toml
+  uninstall           Uninstall a tier, component, or the full decknix system
+  doctor              Verify decknix health or scan for leftover artifacts (--leftovers)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1287,6 +1291,145 @@ Options:
 
       --json
           Output status in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix install`
+
+```text
+Install decknix with a tiered adoption plan
+
+Usage: decknix install [OPTIONS]
+
+Options:
+      --tier <TIER>
+          Target adoption tier (1..5)
+
+      --with <COMPONENT>
+          Enable specific component(s) (framework `<name>` or `org.<name>`)
+
+      --without <COMPONENT>
+          Disable specific component(s) (framework `<name>` or `org.<name>`)
+
+      --org <ORG>
+          Optional org overlay flake reference (e.g. `git+ssh://git@github.com/org/config`)
+
+      --dry-run
+          Show the execution plan without making any changes
+
+  -y, --yes
+          Accept the plan without prompting
+
+      --no-verify
+          Skip running `decknix doctor` after switching
+
+      --user <USER>
+          Override primary username
+
+      --host <HOST>
+          Override system hostname
+
+      --json
+          Output the plan as JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix adopt`
+
+```text
+Adopt or remove a tier or component in ~/.config/decknix/adoption.toml
+
+Usage: decknix adopt [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]
+          Tier number (`1`..`5`) or component name (`linux-builder`, `org.services`, etc.)
+
+Options:
+      --tier <TIER>
+          Set adoption tier (`1`..`5`)
+
+      --with <COMPONENT>
+          Enable component(s)
+
+      --without <COMPONENT>
+          Disable component(s)
+
+      --remove
+          Remove/disable the positional `target` component
+
+      --dry-run
+          Show the change plan without modifying `adoption.toml` or switching
+
+  -y, --yes
+          Skip interactive confirmation
+
+      --no-switch
+          Write `adoption.toml` without running `decknix switch`
+
+      --json
+          Output plan in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix uninstall`
+
+```text
+Uninstall a tier, component, or the full decknix system
+
+Usage: decknix uninstall [OPTIONS]
+
+Options:
+      --tier <TIER>
+          Lower adoption to `<tier - 1>` (e.g. `--tier 4` removes tier 4+ layers, keeping tier 3)
+
+      --component <COMPONENT>
+          Remove a single component (and any components that depend on it)
+
+      --all
+          Full uninstall of decknix and nix-darwin
+
+      --nix
+          With `--all`, also run `/nix/nix-installer uninstall`
+
+      --dry-run
+          Preview the ordered uninstall plan without modifying the system
+
+  -y, --yes
+          Confirm execution without interactive prompt
+
+      --purge-state
+          Also remove runtime session/board state (`~/.config/decknix/agent-sessions.json`, etc.)
+
+      --purge-secrets
+          Also remove stored secrets in `decknix secrets`
+
+      --json
+          Output the plan as JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix doctor`
+
+```text
+Verify decknix health or scan for leftover artifacts (--leftovers)
+
+Usage: decknix doctor [OPTIONS]
+
+Options:
+      --leftovers
+          Scan for leftover artifacts across `/etc`, LaunchAgents/Daemons, `~/Applications/Nix Apps`, and `agentSync`
+
+      --json
+          Output results in JSON format
 
   -h, --help
           Print help

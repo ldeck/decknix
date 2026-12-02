@@ -18,6 +18,7 @@ mod wt_finished;
 mod emacs_cycle;
 mod hub_settings;
 mod login;
+mod onboarding;
 mod secrets;
 
 // 1. Static Core Commands
@@ -96,6 +97,14 @@ enum Commands {
     },
     /// Check status of and perform logins across core and org tools
     Login(login::LoginArgs),
+    /// Install decknix with a tiered adoption plan
+    Install(onboarding::InstallArgs),
+    /// Adopt or remove a tier or component in ~/.config/decknix/adoption.toml
+    Adopt(onboarding::AdoptArgs),
+    /// Uninstall a tier, component, or the full decknix system
+    Uninstall(onboarding::UninstallArgs),
+    /// Verify decknix health or scan for leftover artifacts (--leftovers)
+    Doctor(onboarding::DoctorArgs),
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
         /// Actually perform the copies and commits
@@ -2391,6 +2400,30 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Login(args)) => {
             let code = login::run(&args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Install(args)) => {
+            let code = onboarding::run_install(args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Adopt(args)) => {
+            let code = onboarding::run_adopt(args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Uninstall(args)) => {
+            let code = onboarding::run_uninstall(args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Doctor(args)) => {
+            let code = onboarding::run_doctor(args)?;
             if code != 0 {
                 std::process::exit(code);
             }

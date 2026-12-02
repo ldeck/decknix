@@ -49,16 +49,18 @@ Dependency summary:
 - Verify: `nix build` of the reference config before and after (compare out paths); eval tests per tier fixture as flake checks.
 - As built (2026-10-29): `decknix.role` is kept informational rather than mapped onto tiers, because `mkSystem` passes `developer` when `settings.nix` omits it and any mapping would change existing installs. The manifest is always available as `system.build.decknixManifest` but is linked to `/etc/decknix/manifest.json` only once an adoption file exists, since linking it unconditionally would change every existing system. Tier 0 in an adoption file fails evaluation (there is no system to build). Tiers 1 to 3 get no decknix Emacs until slice 14 adds the basic flavour. Proof of no change: `tests/closure-unchanged.sh` compares drv paths of a real user flake; `checks.<system>.adoption-tiers` covers every tier fixture.
 
-## 3. Installer v2 with layers, plan screen and dry-run
+## 3. Installer v2 with layers, plan screen and dry-run ✓
 
+- Status: **Completed** (`bin/lib/tier0.sh` and `bin/install.sh` implemented; `decknix install` and `decknix adopt` added in `cli/src/onboarding.rs` with existing-install detection, layer dependency cascade, plan screen, `--dry-run`, and `--json`).
 - Repo: decknix. External: none until docs publish. Decisions 3 (upstream Nix via the Determinate installer), 5 (Linux gets tier 0 only), 6 (tier 0 logic as a library in decknix), 10 (token by env var only); layering (spec section 6.0).
 - Depends on: 2.
 - Change: `bin/lib/tier0.sh` (sourceable tier 0 library with a stable function interface) and `bin/install.sh` (tier 0 via the library, plus handoff; `bin/bootstrap.sh` becomes a shim); pinned installer version with the flag that selects upstream Nix (verify it still exists); `decknix install` and `decknix adopt` in the CLI (tier and component prompts, plan screen, `--dry-run`, `--yes`, `--tier`, `--with`, `--without`, `--org`, `--no-verify`); generated user flake with commented personal override files; backup index; `decknix doctor` verify; login hints; detection of existing installs (writes an adoption file reflecting current state, plan shows no changes); installer choices map onto layers (Nix only, decknix base, AI agents, workstation, deckmacs editor as tier 4, agent workspace and boards as tier 5, org overlay components, the org DoS tooling component), which adds tier 5 to `lib/adoption.nix`.
 - Acceptance: whole-script `install.sh` tests (stubbed PATH, temp HOME) cover idempotent re-run, single nix.conf marker, no changes without consent, piped run, refusal on unexpected directory; Rust golden tests for plan output from fixtures; existing-install detection produces an empty plan on the reference machine (`--dry-run`).
 - Verify: test suites; `decknix install --dry-run` on the reference machine; a manual tier 0 run in a throwaway macOS user account.
 
-## 4. Uninstall per layer and full
+## 4. Uninstall per layer and full ✓
 
+- Status: **Completed** (`decknix uninstall` and `decknix doctor --leftovers` implemented in `cli/src/onboarding.rs` and `bin/install.sh --uninstall`, with ordered 8-step plan, SHA-256 hash-checked `agentSync` removal vs backup, preserved `local/` and Keychain secrets, and full artifact class scan).
 - Repo: decknix. External: none. Approval: none beyond spec approval; the first real run on the reference machine is not part of this slice.
 - Depends on: 2, 3.
 - Change: per-layer removal (removing a layer removes the layers that depend on it, spec section 6.0); `decknix uninstall --tier|--component|--all [--nix] [--dry-run] [--purge-state] [--purge-secrets]` and `install.sh --uninstall` fallback; ordered plan from the manifest, backup index and agent-sync manifest (hash-checked); restore of `*.before-nix-darwin` and legacy `*.before-decknix.<ts>` backups; `decknix doctor --leftovers` scanning every path class in `inventory/uninstall-artifacts.md`.
