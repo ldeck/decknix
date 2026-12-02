@@ -646,13 +646,20 @@ struct GhAuthor {
     is_bot: Option<bool>,
 }
 
-/// Review/automation bots that post as GitHub **Organization** accounts, so
-/// `gh` reports neither `is_bot: true` nor the `[bot]` login suffix that App
-/// accounts carry.  Without this allowlist they classify as `Actor::Other`
-/// (a human colleague) and wrongly set `others_reviewed`, hiding PRs under the
-/// `hide-any' reviewed filter.  Matched case-insensitively against the bare
-/// login.
-const KNOWN_BOT_LOGINS: &[&str] = &["copilot-pull-request-reviewer", "augmentcode"];
+/// Review/automation bots that post as GitHub **Organization** or App accounts
+/// where `gh pr view --json comments,reviews` reports neither `is_bot: true`
+/// nor the `[bot]` login suffix.  Without this allowlist they classify as
+/// `Actor::Other` (a human colleague) and wrongly set `others_reviewed` and
+/// `human_said_something`.  Matched case-insensitively against the bare login.
+const KNOWN_BOT_LOGINS: &[&str] = &[
+    "copilot-pull-request-reviewer",
+    "augmentcode",
+    "github-actions",
+    "dependabot",
+    "renovate",
+    "codecov",
+    "sonarcloud",
+];
 
 /// Whether an author LOGIN (with its optional `is_bot` flag) is a bot.  Three
 /// signals, any of which is sufficient: the `is_bot: true` flag GitHub sets on
