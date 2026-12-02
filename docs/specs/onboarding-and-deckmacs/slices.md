@@ -109,8 +109,9 @@ Dependency summary:
 - Acceptance: zero `decknix-` definitions left in deckmacs except aliases and shims; existing personal and overlay config evaluates with only rename warnings; a profile copied from the reference machine migrates every Emacs-only file in `inventory/emacs-footprint.md` section 5 with nothing lost (file count and checksum match); hot-reload works across the rename.
 - Verify: ERT suites plus new migration tests; byte-compile with zero warnings; reload test in a separate `emacs -Q --batch`, never the user's daemon.
 
-## 10. Overlay component manifest and adoption toggles
+## 10. Overlay component manifest and adoption toggles ✓
 
+- Status: **Completed** (`decknixOrg` exported from `decknix-config/flake.nix` declaring `core`, `ai`, `services`, `tooling`, `emacs`, `dos` components, secrets, identity fields, and login hints; `decknix.adoption.org.*` and tier-aware gates wired across `flake.nix`, `home.nix`, and `modules/emacs/default.nix`; verified evaluation at Tiers 1, 2, and 4).
 - Repo: overlay (and a small decknix loader change if needed). External: push overlay (user). Approval: confirm the component list in `inventory/org-overlay.md` section 6.
 - Depends on: 2. Its Emacs component also needs 9.
 - Change: overlay exports `decknixOrg` (components, secrets, identity fields, login hints); gates every component on `decknix.adoption.org.<id>.enable`; Emacs component also requires deckmacs (tier 4, or tier 5 for packages on the agent workspace or boards); the org DoS tooling component requires tier 5; `bootstrap.sh` replaced by a thin installer that calls `decknix install --org <ref>`; stale hand-written options JSON replaced by generated output; org-specific settings moved out of the framework (for example the registry `netrc-file` in `modules/darwin/default.nix:76-83`); private overlay doc written (named components, secrets, logins, pipeline links).
