@@ -607,7 +607,7 @@ pub fn evaluate_feeds(
                         format!("commit:{}:failed:{}", commit, failed.join(",")),
                         "shipper",
                         format!(
-                            "[router: kargo.dev_stg_reverify] {} failed non-prd Kargo stage(s) [{}] at commit {}. Check that GKE pods are healthy and RepoSync is idle; if so, re-run Kargo verification and send evidence to coordinator (if unhealthy, escalate to verifier/coordinator).",
+                            "[router: kargo.dev_stg_reverify] {} failed non-prd Kargo stage(s) [{}] at commit {}. Check that GKE pods are healthy and RepoSync has been idle; if so, re-run `kargo verify stage` (do NOT promote any stage; dev/stg auto-promote and prd is human-gated) and send evidence to coordinator.",
                             subject,
                             failed.join(", "),
                             commit
