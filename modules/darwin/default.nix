@@ -18,6 +18,7 @@ in
     ./aerospace.nix
     ./hub.nix
     ./iap-proxy.nix
+    ./router.nix
   ];
 
   # The decknix custom packages (decknix-cli/hub, nix-open) are provided by

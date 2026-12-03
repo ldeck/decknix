@@ -46,8 +46,9 @@ State is persisted at `~/.local/state/decknix/router/state.json`. Each transitio
 | `pr.approved_with_comments` | Open, non-draft, authored by viewer, approved (`review_decision == "APPROVED"` or `approvers` non-empty), `ci.status == "pass"`, and `unresolved_total > 0` or `human_said_something == true` | `shepherd` (fallback: owning `builder`, then `coordinator`) | Shepherd classifies blocking vs follow-up per policy. |
 | `pr.ci_red` | Open, non-draft, authored by viewer, `ci.status == "fail"` | `shepherd` (fallback: owning `builder`, then `coordinator`) | Names failing check(s) and `head_sha`. |
 | `pr.changes_requested` | Open, non-draft, authored by viewer, `review_decision == "CHANGES_REQUESTED"` | `shepherd` (fallback: owning `builder`, then `coordinator`) | Routes review feedback to fix/reply. |
-| `pr.approval_dismissed` | Open, non-draft, authored by viewer, `review_stale == true` | `shepherd` (fallback: `coordinator`) | Signals that a push invalidated prior approval. |
-| `kargo.stage_failed` | Merged PR has non-empty `failed` array in `kargo-stages.json` | `verifier` (fallback: `coordinator`) | Names failed Kargo stage(s) and merge commit. |
+| `pr.approval_dismissed` | Open, non-draft, authored by viewer, `review_stale == true`, `ci.status == "pass"`, `!bot_pending`, and `bot_unresolved == 0` | `shepherd` (fallback: `coordinator`) | Held until bots and CI settle on `head_sha`; includes a HARD GATE forbidding human reviewer re-requests until bots are settled. |
+| `kargo.dev_stg_reverify` | Merged PR has non-production stage(s) (`*-dev` / `*-stg`) in `failed` array in `kargo-stages.json` | `shipper` | Shipper may re-run dev/stg verification when GKE pods are healthy and RepoSync has been idle, and must send evidence to `coordinator`. |
+| `kargo.stage_failed` | Merged PR has production stage(s) (`*-prd`) in `failed` array in `kargo-stages.json` | `coordinator` **ONLY** | Production re-verify and promotion remain strictly human-gated. |
 | `kargo.prd_ready` | Merged PR has reached all pre-prd stages and its next stage in `manual` is a `*prd*` stage | `coordinator` **ONLY** | **Never** routed to `shipper`; production promotion requires explicit human approval. |
 | `lane.blocked_turn` | Live lane is in `"working"` state for `> blocked_turn_secs` (default `1800`s) while `queued > 0` | `coordinator` **ONLY** | Reports blocked lane instead of stacking more messages. |
 | `lane.dead_with_work` | Open non-draft PR's owning session is not live or in `"killed"` / `"netfail"` state | `coordinator` **ONLY** | Alerts coordinator to resume or reassign the lane. |
@@ -71,6 +72,13 @@ Configured via `~/.config/decknix/router.json` (or CLI flags):
 ## 5. Turn Hygiene Rules
 1. **No foreground poll/sleep loops >30s:** Builders and shepherds must never run foreground `while true; do ... sleep ...; done` loops waiting on CI or Gradle. Use background execution (`run_in_background`) so the session prompt returns to idle and can receive `decknix session send` messages immediately.
 2. **Blocked-turn escalation:** When `decknix router` detects a lane in `"working"` state for more than `blocked_turn_secs` with pending messages, it alerts `coordinator` rather than queuing additional work onto the blocked lane.
+
+### 5.2 Resolved Operational Configuration (Approved by Lachlan)
+1. **Poll Interval & Quiet Hours**: `120s` (2 minutes) poll interval; active window `07:00–19:00` local time (`Australia/Sydney`). Outside `07:00–19:00`, the router automatically runs in **shadow summary only** (`effective_mode_at` returns `Shadow`, updating `pipeline.json` and `daily-summary.jsonl` without waking lanes overnight).
+2. **Shipper Kargo Non-Prod Re-Verify Authority**: The `shipper` lane may re-run a Kargo `*-dev` or `*-stg` verification (`kargo.dev_stg_reverify`) by itself when GKE pods are healthy and RepoSync has been idle, and must send evidence to the `coordinator` each time. `*-prd` re-verify and promotion remain strictly human-gated (`coordinator` only).
+3. **Builders per Repo**: `max_builders_per_repo = 1` (one `builder` per repository).
+4. **Daemon Placement**: Runs as a dedicated `launchd` user agent (`org.nixos.decknix-router` via `decknix.services.router.enable = true` in `modules/darwin/router.nix`), surviving Emacs restarts while the Emacs `*Agent Sidebar*` reads `~/.config/decknix/hub/pipeline.json` from cache.
+5. **Bot-Settled Gate on Re-Request**: The router holds `pr.approval_dismissed` until `ci.status == "pass"`, `!bot_pending`, and `bot_unresolved == 0`, and includes an explicit HARD GATE in the routed message forbidding human reviewer re-requests until bots have settled on `head_sha`.
 
 ## 6. Sidebar `Pipeline` Section & `pipeline.json` Schema
 

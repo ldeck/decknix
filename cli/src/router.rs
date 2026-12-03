@@ -85,9 +85,15 @@ impl RouterMode {
 pub struct RouterConfig {
     pub enabled: bool,
     pub mode: RouterMode,
+    /// Poll interval in seconds (Lachlan: 120s = 2 minutes).
     pub interval_secs: u64,
     pub cooldown_secs: i64,
     pub blocked_turn_secs: u64,
+    /// Quiet hours in local time (Lachlan: outside 07:00..19:00 is shadow summary only).
+    pub active_start_hour: u32,
+    pub active_end_hour: u32,
+    /// Maximum concurrent builder lanes per repository (Lachlan: 1).
+    pub max_builders_per_repo: u32,
     pub disabled_rules: BTreeSet<String>,
 }
 
@@ -96,9 +102,12 @@ impl Default for RouterConfig {
         Self {
             enabled: true,
             mode: RouterMode::Shadow,
-            interval_secs: 60,
+            interval_secs: 120,
             cooldown_secs: 1800,
             blocked_turn_secs: 1800,
+            active_start_hour: 7,
+            active_end_hour: 19,
+            max_builders_per_repo: 1,
             disabled_rules: BTreeSet::new(),
         }
     }
@@ -111,6 +120,23 @@ impl RouterConfig {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// True when `local_hour` (0..23) is outside `[active_start_hour, active_end_hour)`.
+    pub fn is_quiet_hour(&self, local_hour: u32) -> bool {
+        if self.active_start_hour == 0 && self.active_end_hour >= 24 {
+            return false;
+        }
+        !(self.active_start_hour..self.active_end_hour).contains(&local_hour)
+    }
+
+    /// Effective mode at `local_hour`: quiet hours force `Shadow` (summary only overnight).
+    pub fn effective_mode_at(&self, local_hour: u32) -> RouterMode {
+        if self.is_quiet_hour(local_hour) {
+            RouterMode::Shadow
+        } else {
+            self.mode
+        }
     }
 }
 
@@ -518,16 +544,24 @@ pub fn evaluate_feeds(
                     );
                 }
 
-                // Rule E: pr.approval_dismissed -> shepherd
-                if review_stale {
+                // Rule E: pr.approval_dismissed -> shepherd (gated on CI green + bots settled!)
+                let bot_pending = pr
+                    .get("bot_pending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let bot_unres = pr
+                    .get("bot_unresolved")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if review_stale && ci_status == "pass" && !bot_pending && bot_unres == 0 {
                     push_event(
                         "pr.approval_dismissed",
                         subject.clone(),
                         format!("sha:{}", head_sha),
                         "shepherd",
                         format!(
-                            "[router: pr.approval_dismissed] {} had its prior approval invalidated at {}. Re-request review once CI and bots settle.",
-                            url, head_sha
+                            "[router: pr.approval_dismissed] {} had its prior approval invalidated at {}. HARD GATE: confirm all bots (Copilot, Augment, local review) and CI have settled on {} with 0 unresolved bot threads BEFORE re-requesting or notifying human reviewers.",
+                            url, head_sha, head_sha
                         ),
                     );
                 }
@@ -552,18 +586,34 @@ pub fn evaluate_feeds(
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             if !failed.is_empty() {
-                push_event(
-                    "kargo.stage_failed",
-                    subject.clone(),
-                    format!("commit:{}:failed:{}", commit, failed.join(",")),
-                    "verifier",
-                    format!(
-                        "[router: kargo.stage_failed] {} failed Kargo stage(s) [{}] at commit {}. Inspect Kargo/GKE verification logs.",
-                        subject,
-                        failed.join(", "),
-                        commit
-                    ),
-                );
+                let any_prd = failed.iter().any(|s| s.contains("prd"));
+                if any_prd {
+                    push_event(
+                        "kargo.stage_failed",
+                        subject.clone(),
+                        format!("commit:{}:failed:{}", commit, failed.join(",")),
+                        "coordinator",
+                        format!(
+                            "[router: kargo.stage_failed] {} failed production Kargo stage(s) [{}] at commit {}. Production re-verify and promotion are human-gated.",
+                            subject,
+                            failed.join(", "),
+                            commit
+                        ),
+                    );
+                } else {
+                    push_event(
+                        "kargo.dev_stg_reverify",
+                        subject.clone(),
+                        format!("commit:{}:failed:{}", commit, failed.join(",")),
+                        "shipper",
+                        format!(
+                            "[router: kargo.dev_stg_reverify] {} failed non-prd Kargo stage(s) [{}] at commit {}. Check that GKE pods are healthy and RepoSync is idle; if so, re-run Kargo verification and send evidence to coordinator (if unhealthy, escalate to verifier/coordinator).",
+                            subject,
+                            failed.join(", "),
+                            commit
+                        ),
+                    );
+                }
             }
 
             let stages: Vec<&str> = entry
@@ -644,6 +694,7 @@ const ALL_RULES: &[&str] = &[
     "pr.ci_red",
     "pr.changes_requested",
     "pr.approval_dismissed",
+    "kargo.dev_stg_reverify",
     "kargo.stage_failed",
     "kargo.prd_ready",
     "lane.blocked_turn",
@@ -1067,9 +1118,12 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
     let router_state_dir = state_root.join("router");
     match action {
         RouterAction::Tick(args) => {
+            use chrono::Timelike;
             let mut cfg = RouterConfig::load(&config_dir);
             if let Some(m) = args.mode {
                 cfg.mode = m;
+            } else {
+                cfg.mode = cfg.effective_mode_at(chrono::Local::now().hour());
             }
             let mut state = RouterState::load(&router_state_dir);
             let wip_json: Value = fs::read_to_string(config_dir.join("hub/github-wip.json"))
@@ -1470,5 +1524,90 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_pipeline_feed(tmp.path(), &feed2).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn approval_dismissed_waits_for_bots_settled_and_dev_stg_reverify_routes_to_shipper() {
+        let mut cfg = RouterConfig::default();
+        cfg.mode = RouterMode::Active;
+        let mut state = RouterState::default();
+
+        // 1. Stale approval with bot_pending = true must NOT fire yet
+        let wip_bot_busy = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/widgets",
+                "prs": [{
+                    "number": 91,
+                    "state": "OPEN",
+                    "draft": false,
+                    "author": "alice",
+                    "head_sha": "sha1",
+                    "ci": { "status": "pass", "checks": [] },
+                    "review_decision": "REVIEW_REQUIRED",
+                    "review_stale": true,
+                    "bot_pending": true,
+                    "bot_unresolved": 0
+                }]
+            }]
+        });
+        assert!(evaluate_feeds(&cfg, &mut state, &wip_bot_busy, &Value::Null, &[], 5000).is_empty());
+
+        // 2. Once bots settle (bot_pending = false, bot_unresolved = 0, ci = pass), it fires with HARD GATE
+        let wip_settled = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/widgets",
+                "prs": [{
+                    "number": 91,
+                    "state": "OPEN",
+                    "draft": false,
+                    "author": "alice",
+                    "head_sha": "sha1",
+                    "ci": { "status": "pass", "checks": [] },
+                    "review_decision": "REVIEW_REQUIRED",
+                    "review_stale": true,
+                    "bot_pending": false,
+                    "bot_unresolved": 0
+                }]
+            }]
+        });
+        let ev = evaluate_feeds(&cfg, &mut state, &wip_settled, &Value::Null, &[], 5060);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].rule_id, "pr.approval_dismissed");
+        assert!(ev[0].message.contains("HARD GATE"));
+
+        // 3. Kargo us-dev failure routes to shipper (`kargo.dev_stg_reverify`), while us-prd failure routes to coordinator
+        let kargo = json!({
+            "prs": [
+                {
+                    "repo": "acme/widgets",
+                    "number": 92,
+                    "merge_commit": "c1",
+                    "stages": ["us-dev", "us-stg", "us-prd"],
+                    "reached": [],
+                    "failed": ["us-dev"]
+                },
+                {
+                    "repo": "acme/widgets",
+                    "number": 93,
+                    "merge_commit": "c2",
+                    "stages": ["us-dev", "us-stg", "us-prd"],
+                    "reached": ["us-dev", "us-stg"],
+                    "failed": ["us-prd"]
+                }
+            ]
+        });
+        let kev = evaluate_feeds(&cfg, &mut state, &Value::Null, &kargo, &[], 5120);
+        assert_eq!(kev.len(), 2);
+        assert_eq!(kev[0].rule_id, "kargo.dev_stg_reverify");
+        assert_eq!(kev[0].effective_target, "shipper");
+        assert_eq!(kev[1].rule_id, "kargo.stage_failed");
+        assert_eq!(kev[1].effective_target, "coordinator");
+
+        // 4. Quiet hours check: 07:00..19:00 active, 21:00 quiet (falls back to Shadow)
+        assert!(!cfg.is_quiet_hour(10));
+        assert!(cfg.is_quiet_hour(21));
+        assert_eq!(cfg.effective_mode_at(21), RouterMode::Shadow);
     }
 }
