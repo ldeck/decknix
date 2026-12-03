@@ -20,6 +20,7 @@ mod hub_settings;
 mod login;
 mod onboarding;
 mod brew;
+mod router;
 mod secrets;
 
 // 1. Static Core Commands
@@ -110,6 +111,11 @@ enum Commands {
     Brew {
         #[command(subcommand)]
         action: brew::BrewAction,
+    },
+    /// Model-free event router for role-specialised agent lanes (shipper, shepherd, builder, verifier, coordinator)
+    Router {
+        #[command(subcommand)]
+        action: router::RouterAction,
     },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
@@ -2436,6 +2442,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Brew { action }) => {
             let code = brew::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Router { action }) => {
+            let code = router::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }

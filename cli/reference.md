@@ -26,6 +26,7 @@ Commands:
   uninstall           Uninstall a tier, component, or the full decknix system
   doctor              Verify decknix health or scan for leftover artifacts (--leftovers)
   brew                Read-only Homebrew audit helper (classifies leaves and casks as duplicate, migratable, or keep)
+  router              Model-free event router for role-specialised agent lanes (shipper, shepherd, builder, verifier, coordinator)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1461,6 +1462,92 @@ Usage: decknix brew audit [OPTIONS]
 Options:
       --json
           Output the audit report in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix router`
+
+```text
+Model-free event router for role-specialised agent lanes (shipper, shepherd, builder, verifier, coordinator)
+
+Usage: decknix router <COMMAND>
+
+Commands:
+  tick     Run a single event-router poll cycle over hub feeds and live session state
+  summary  Show daily summary of routed/shadowed events by rule and target role
+  status   Show router configuration, mode, kill switches, and persisted state count
+  daemon   Run the event router continuously at a fixed poll interval
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix router tick`
+
+```text
+Run a single event-router poll cycle over hub feeds and live session state
+
+Usage: decknix router tick [OPTIONS]
+
+Options:
+      --mode <MODE>
+          Override operating mode (`shadow`, `assist`, `active`)
+
+          [possible values: shadow, assist, active]
+
+      --dry-run
+          Evaluate and print transitions without sending messages or updating state
+
+      --json
+          Output results in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix router summary`
+
+```text
+Show daily summary of routed/shadowed events by rule and target role
+
+Usage: decknix router summary [OPTIONS]
+
+Options:
+      --json
+          Output summary in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix router status`
+
+```text
+Show router configuration, mode, kill switches, and persisted state count
+
+Usage: decknix router status [OPTIONS]
+
+Options:
+      --json
+          Output status in JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix router daemon`
+
+```text
+Run the event router continuously at a fixed poll interval
+
+Usage: decknix router daemon [OPTIONS]
+
+Options:
+      --interval <INTERVAL>
+          Poll interval in seconds (default from router.json, or 60s)
 
   -h, --help
           Print help
