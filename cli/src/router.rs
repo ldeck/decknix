@@ -912,6 +912,16 @@ pub fn build_pipeline_feed(
                     .find(|l| l.prs.iter().any(|p| p.eq_ignore_ascii_case(&pr_ref)))
                     .and_then(|l| l.tags.iter().find(|t| t.starts_with("lane-")).cloned());
 
+                let pr_updated_iso = pr
+                    .get("updated")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| now_iso.clone());
+                let default_stage_ts = if stage == "done" {
+                    pr_updated_iso.clone()
+                } else {
+                    now_iso.clone()
+                };
                 let prev = state.items.get(&id).cloned();
                 let (since, entered_stage_at, mut history) = match prev {
                     Some(ref old) => {
@@ -919,21 +929,23 @@ pub fn build_pipeline_feed(
                         let entered = if old.stage != stage {
                             h.push(PipelineHistoryEntry {
                                 stage: stage.to_string(),
-                                at: now_iso.clone(),
+                                at: default_stage_ts.clone(),
                                 by: role.to_string(),
                             });
-                            now_iso.clone()
+                            default_stage_ts.clone()
+                        } else if stage == "done" && old.entered_stage_at == old.since {
+                            pr_updated_iso.clone()
                         } else {
                             old.entered_stage_at.clone()
                         };
                         (old.since.clone(), entered, h)
                     }
                     None => (
-                        now_iso.clone(),
-                        now_iso.clone(),
+                        default_stage_ts.clone(),
+                        default_stage_ts.clone(),
                         vec![PipelineHistoryEntry {
                             stage: stage.to_string(),
-                            at: now_iso.clone(),
+                            at: default_stage_ts,
                             by: role.to_string(),
                         }],
                     ),
@@ -971,15 +983,13 @@ pub fn build_pipeline_feed(
 
     // Retain `done` items for 24h (86400s); drop disappeared non-done items
     state.items.retain(|id, item| {
-        if active_ids.contains(id) {
-            return true;
-        }
         if item.stage == "done" {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&item.entered_stage_at) {
                 return now - dt.timestamp() <= 86400;
             }
+            return false;
         }
-        false
+        active_ids.contains(id)
     });
 
     let mut counts = BTreeMap::new();
@@ -995,7 +1005,21 @@ pub fn build_pipeline_feed(
     ] {
         counts.insert(st.to_string(), 0);
     }
-    let items: Vec<PipelineItem> = state.items.values().cloned().collect();
+    let mut items: Vec<PipelineItem> = state.items.values().cloned().collect();
+    items.sort_by_key(|it| {
+        let rank = match it.stage.as_str() {
+            "blocked" => 0,
+            "waiting-human" => 1,
+            "queued" => 2,
+            "claimed" => 3,
+            "processing" => 4,
+            "shipping" => 5,
+            "detected" => 6,
+            "done" => 7,
+            _ => 8,
+        };
+        (rank, it.id.clone())
+    });
     for item in &items {
         *counts.entry(item.stage.clone()).or_insert(0) += 1;
     }
@@ -1003,12 +1027,6 @@ pub fn build_pipeline_feed(
     let pipeline_lanes: Vec<PipelineLane> = lanes
         .iter()
         .map(|l| {
-            let tag = l
-                .tags
-                .iter()
-                .find(|t| t.starts_with("lane-"))
-                .cloned()
-                .unwrap_or_else(|| l.buffer.clone());
             let role = l
                 .tags
                 .iter()
@@ -1020,6 +1038,12 @@ pub fn build_pipeline_feed(
                 })
                 .cloned()
                 .unwrap_or_else(|| "builder".to_string());
+            let tag = l
+                .tags
+                .iter()
+                .find(|t| t.starts_with("lane-"))
+                .cloned()
+                .unwrap_or_else(|| role.clone());
             PipelineLane {
                 tag,
                 buffer: l.buffer.clone(),
@@ -1113,6 +1137,81 @@ fn default_dirs() -> (PathBuf, PathBuf) {
     (config_dir, state_root)
 }
 
+pub fn load_live_lanes(sessions_dir: &Path, now: i64) -> Vec<LiveLaneSnapshot> {
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with('_'))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let state = val.get("state").and_then(Value::as_str).unwrap_or("idle").to_string();
+        let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+        if state == "dead" || status == "killed" {
+            continue;
+        }
+        let tags: Vec<String> = val
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        let is_lane_or_role = tags.iter().any(|t| {
+            t.starts_with("lane-")
+                || matches!(
+                    t.as_str(),
+                    "shipper" | "builder" | "shepherd" | "verifier" | "researcher" | "coordinator"
+                )
+        });
+        if !is_lane_or_role {
+            continue;
+        }
+        let id = val.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let buffer = val.get("buffer").and_then(Value::as_str).unwrap_or("").to_string();
+        let since_ts = val
+            .get("busy_since")
+            .and_then(Value::as_i64)
+            .or_else(|| val.get("state_since").and_then(Value::as_i64))
+            .or_else(|| val.get("last_activity").and_then(Value::as_i64));
+        let working_secs = since_ts.map(|ts| (now - ts).max(0) as u64).unwrap_or(0);
+        let queued = match val.get("queued") {
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
+            Some(Value::Object(m)) => {
+                let c = m.get("compose").and_then(Value::as_u64).unwrap_or(0);
+                let d = m.get("dispatch").and_then(Value::as_u64).unwrap_or(0);
+                (c + d) as u32
+            }
+            _ => 0,
+        };
+        out.push(LiveLaneSnapshot {
+            id,
+            buffer,
+            tags,
+            state,
+            working_secs,
+            queued,
+            prs: Vec::new(),
+        });
+    }
+    out.sort_by(|a, b| a.buffer.cmp(&b.buffer));
+    out
+}
+
 pub fn run(action: RouterAction) -> anyhow::Result<i32> {
     let (config_dir, state_root) = default_dirs();
     let router_state_dir = state_root.join("router");
@@ -1135,8 +1234,9 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null);
             let now = now_epoch();
-            let events = evaluate_feeds(&cfg, &mut state, &wip_json, &kargo_json, &[], now);
-            let feed = build_pipeline_feed(&cfg, &mut state, &wip_json, &kargo_json, &[], now);
+            let lanes = load_live_lanes(&state_root.join("sessions"), now);
+            let events = evaluate_feeds(&cfg, &mut state, &wip_json, &kargo_json, &lanes, now);
+            let feed = build_pipeline_feed(&cfg, &mut state, &wip_json, &kargo_json, &lanes, now);
             let mut dispatcher = RealDispatcher {
                 state_root: state_root.clone(),
             };
