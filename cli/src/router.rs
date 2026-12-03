@@ -126,11 +126,75 @@ pub struct RoutedEvent {
     pub at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHistoryEntry {
+    pub stage: String,
+    pub at: String,
+    pub by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineLinks {
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineItem {
+    pub id: String,
+    pub kind: String,
+    pub repo: String,
+    pub number: Option<u64>,
+    pub key: Option<String>,
+    pub title: String,
+    pub stage: String,
+    pub role: String,
+    pub lane: Option<String>,
+    pub since: String,
+    pub entered_stage_at: String,
+    pub history: Vec<PipelineHistoryEntry>,
+    pub last_event: String,
+    pub next_action: String,
+    pub blocked_reason: Option<String>,
+    pub stuck_reason: Option<String>,
+    pub links: PipelineLinks,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineLane {
+    pub tag: String,
+    pub buffer: String,
+    pub role: String,
+    pub engine: String,
+    pub state: String,
+    pub since: String,
+    pub queued: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineRuleStatus {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineFeed {
+    pub version: u32,
+    pub mode: String,
+    pub interval_secs: u64,
+    pub updated: String,
+    pub counts: BTreeMap<String, usize>,
+    pub items: Vec<PipelineItem>,
+    pub lanes: Vec<PipelineLane>,
+    pub rules: Vec<PipelineRuleStatus>,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RouterState {
     /// Key `"<rule_id>|<subject>"` -> `(token, epoch_secs)`
     pub seen: BTreeMap<String, (String, i64)>,
+    /// Key `"<item_id>"` -> persisted `PipelineItem` (for stage transition history and 24h `done` retention)
+    pub items: BTreeMap<String, PipelineItem>,
 }
 
 impl RouterState {
@@ -574,6 +638,377 @@ pub fn evaluate_feeds(
     events
 }
 
+const ALL_RULES: &[&str] = &[
+    "pr.merge_ready",
+    "pr.approved_with_comments",
+    "pr.ci_red",
+    "pr.changes_requested",
+    "pr.approval_dismissed",
+    "kargo.stage_failed",
+    "kargo.prd_ready",
+    "lane.blocked_turn",
+    "lane.dead_with_work",
+];
+
+fn extract_ticket_key(title: &str, branch: &str) -> Option<String> {
+    for src in [title, branch] {
+        for word in src.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+            if let Some((prefix, num)) = word.split_once('-') {
+                if prefix.len() >= 2
+                    && prefix.chars().all(|c| c.is_ascii_alphabetic())
+                    && !num.is_empty()
+                    && num.chars().all(|c| c.is_ascii_digit())
+                {
+                    return Some(format!("{}-{}", prefix.to_ascii_uppercase(), num));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_iso8601(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+}
+
+/// Build the `PipelineFeed` (`~/.config/decknix/hub/pipeline.json`) from current hub feeds,
+/// live lanes, and `RouterState`, updating stage transition history and retaining `done` items for 24h.
+pub fn build_pipeline_feed(
+    config: &RouterConfig,
+    state: &mut RouterState,
+    wip_json: &Value,
+    kargo_json: &Value,
+    lanes: &[LiveLaneSnapshot],
+    now: i64,
+) -> PipelineFeed {
+    let now_iso = format_iso8601(now);
+    let viewer = wip_json.get("viewer").and_then(Value::as_str).unwrap_or("");
+    let mut active_ids = BTreeSet::new();
+
+    // Map PR key (`repo#num`) to Kargo entry
+    let mut kargo_by_pr: BTreeMap<String, &Value> = BTreeMap::new();
+    if let Some(kprs) = kargo_json.get("prs").and_then(Value::as_array) {
+        for entry in kprs {
+            let repo = entry.get("repo").and_then(Value::as_str).unwrap_or("");
+            let num = entry.get("number").and_then(Value::as_u64).unwrap_or(0);
+            if !repo.is_empty() && num > 0 {
+                kargo_by_pr.insert(format!("{}#{}", repo.to_ascii_lowercase(), num), entry);
+            }
+        }
+    }
+
+    if let Some(repos) = wip_json.get("repos").and_then(Value::as_array) {
+        for repo_obj in repos {
+            let repo_name = repo_obj.get("repo").and_then(Value::as_str).unwrap_or("");
+            let Some(prs) = repo_obj.get("prs").and_then(Value::as_array) else {
+                continue;
+            };
+            for pr in prs {
+                let pr_state = pr.get("state").and_then(Value::as_str).unwrap_or("");
+                let draft = pr.get("draft").and_then(Value::as_bool).unwrap_or(false);
+                if draft {
+                    continue;
+                }
+                let author = pr.get("author").and_then(Value::as_str).unwrap_or("");
+                if !viewer.is_empty() && !author.is_empty() && !author.eq_ignore_ascii_case(viewer) {
+                    continue;
+                }
+                let num = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+                let title = pr.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                let branch = pr.get("branch").and_then(Value::as_str).unwrap_or("");
+                let url = pr.get("url").and_then(Value::as_str).map(String::from);
+                let pr_ref = format!("{}#{}", repo_name, num);
+                let id = format!("pr:{}", pr_ref);
+                let ci_status = pr.pointer("/ci/status").and_then(Value::as_str).unwrap_or("");
+                let decision = pr.get("review_decision").and_then(Value::as_str).unwrap_or("");
+                let review_stale = pr.get("review_stale").and_then(Value::as_bool).unwrap_or(false);
+                let mergeable = pr.get("mergeable").and_then(Value::as_str).unwrap_or("");
+                let merge_state = pr.get("merge_state").and_then(Value::as_str).unwrap_or("");
+                let unres = pr.get("unresolved_total").and_then(Value::as_u64).unwrap_or(0);
+                let human_said = pr.get("human_said_something").and_then(Value::as_bool).unwrap_or(false);
+
+                let kentry = kargo_by_pr.get(&pr_ref.to_ascii_lowercase()).copied();
+                let (stage, role, last_event, next_action, blocked_reason, stuck_reason) =
+                    if pr_state == "MERGED" {
+                        if let Some(ke) = kentry {
+                            let failed: Vec<&str> = ke
+                                .get("failed")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            let stages: Vec<&str> = ke
+                                .get("stages")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            let reached: BTreeSet<&str> = ke
+                                .get("reached")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            let manual: BTreeSet<&str> = ke
+                                .get("manual")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            if !failed.is_empty() {
+                                (
+                                    "blocked",
+                                    "verifier",
+                                    "kargo.stage_failed",
+                                    "inspect failed Kargo stage",
+                                    Some(format!("Kargo failed: {}", failed.join(", "))),
+                                    Some("kargo failed, needs verifier".to_string()),
+                                )
+                            } else if let Some(&next_st) = stages.iter().find(|&&s| !reached.contains(s)) {
+                                if manual.contains(next_st) && next_st.contains("prd") {
+                                    (
+                                        "waiting-human",
+                                        "coordinator",
+                                        "kargo.prd_ready",
+                                        "human go for prd promotion",
+                                        None,
+                                        None,
+                                    )
+                                } else {
+                                    (
+                                        "shipping",
+                                        "shipper",
+                                        "kargo.promoting",
+                                        "watch Kargo verification",
+                                        None,
+                                        None,
+                                    )
+                                }
+                            } else {
+                                ("done", "shipper", "kargo.verified", "close Jira card", None, None)
+                            }
+                        } else {
+                            ("done", "shipper", "pr.merged", "verified", None, None)
+                        }
+                    } else if pr_state == "OPEN" {
+                        if mergeable == "CONFLICTING" {
+                            (
+                                "blocked",
+                                "shepherd",
+                                "pr.conflict",
+                                "rebase onto base branch",
+                                Some("merge conflict".to_string()),
+                                None,
+                            )
+                        } else if ci_status == "fail" {
+                            (
+                                "blocked",
+                                "shepherd",
+                                "pr.ci_red",
+                                "fix failing CI check",
+                                Some("CI red".to_string()),
+                                None,
+                            )
+                        } else if decision == "CHANGES_REQUESTED" {
+                            (
+                                "processing",
+                                "shepherd",
+                                "pr.changes_requested",
+                                "address review changes",
+                                None,
+                                None,
+                            )
+                        } else if decision == "APPROVED"
+                            && !review_stale
+                            && ci_status == "pass"
+                            && mergeable == "MERGEABLE"
+                            && matches!(merge_state, "CLEAN" | "HAS_HOOKS")
+                            && unres == 0
+                            && !human_said
+                        {
+                            (
+                                "queued",
+                                "shipper",
+                                "pr.merge_ready",
+                                "re-check live & merge",
+                                None,
+                                None,
+                            )
+                        } else if unres > 0 || human_said {
+                            (
+                                "queued",
+                                "shepherd",
+                                "pr.approved_with_comments",
+                                "reply & resolve threads",
+                                None,
+                                None,
+                            )
+                        } else {
+                            (
+                                "waiting-human",
+                                "coordinator",
+                                "pr.awaiting_review",
+                                "await human review",
+                                None,
+                                None,
+                            )
+                        }
+                    } else {
+                        continue;
+                    };
+
+                active_ids.insert(id.clone());
+                let lane_match = lanes
+                    .iter()
+                    .find(|l| l.prs.iter().any(|p| p.eq_ignore_ascii_case(&pr_ref)))
+                    .and_then(|l| l.tags.iter().find(|t| t.starts_with("lane-")).cloned());
+
+                let prev = state.items.get(&id).cloned();
+                let (since, entered_stage_at, mut history) = match prev {
+                    Some(ref old) => {
+                        let mut h = old.history.clone();
+                        let entered = if old.stage != stage {
+                            h.push(PipelineHistoryEntry {
+                                stage: stage.to_string(),
+                                at: now_iso.clone(),
+                                by: role.to_string(),
+                            });
+                            now_iso.clone()
+                        } else {
+                            old.entered_stage_at.clone()
+                        };
+                        (old.since.clone(), entered, h)
+                    }
+                    None => (
+                        now_iso.clone(),
+                        now_iso.clone(),
+                        vec![PipelineHistoryEntry {
+                            stage: stage.to_string(),
+                            at: now_iso.clone(),
+                            by: role.to_string(),
+                        }],
+                    ),
+                };
+                if history.len() > 8 {
+                    let drop = history.len() - 8;
+                    history.drain(0..drop);
+                }
+
+                state.items.insert(
+                    id.clone(),
+                    PipelineItem {
+                        id,
+                        kind: "pr".to_string(),
+                        repo: repo_name.to_string(),
+                        number: Some(num),
+                        key: extract_ticket_key(&title, branch),
+                        title,
+                        stage: stage.to_string(),
+                        role: role.to_string(),
+                        lane: lane_match,
+                        since,
+                        entered_stage_at,
+                        history,
+                        last_event: last_event.to_string(),
+                        next_action: next_action.to_string(),
+                        blocked_reason,
+                        stuck_reason,
+                        links: PipelineLinks { url },
+                    },
+                );
+            }
+        }
+    }
+
+    // Retain `done` items for 24h (86400s); drop disappeared non-done items
+    state.items.retain(|id, item| {
+        if active_ids.contains(id) {
+            return true;
+        }
+        if item.stage == "done" {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&item.entered_stage_at) {
+                return now - dt.timestamp() <= 86400;
+            }
+        }
+        false
+    });
+
+    let mut counts = BTreeMap::new();
+    for st in [
+        "detected",
+        "queued",
+        "claimed",
+        "processing",
+        "waiting-human",
+        "shipping",
+        "done",
+        "blocked",
+    ] {
+        counts.insert(st.to_string(), 0);
+    }
+    let items: Vec<PipelineItem> = state.items.values().cloned().collect();
+    for item in &items {
+        *counts.entry(item.stage.clone()).or_insert(0) += 1;
+    }
+
+    let pipeline_lanes: Vec<PipelineLane> = lanes
+        .iter()
+        .map(|l| {
+            let tag = l
+                .tags
+                .iter()
+                .find(|t| t.starts_with("lane-"))
+                .cloned()
+                .unwrap_or_else(|| l.buffer.clone());
+            let role = l
+                .tags
+                .iter()
+                .find(|t| {
+                    matches!(
+                        t.as_str(),
+                        "shipper" | "shepherd" | "builder" | "verifier" | "researcher" | "coordinator"
+                    )
+                })
+                .cloned()
+                .unwrap_or_else(|| "builder".to_string());
+            PipelineLane {
+                tag,
+                buffer: l.buffer.clone(),
+                role,
+                engine: "v8".to_string(),
+                state: l.state.clone(),
+                since: format_iso8601(now - l.working_secs as i64),
+                queued: l.queued,
+            }
+        })
+        .collect();
+
+    let rules: Vec<PipelineRuleStatus> = ALL_RULES
+        .iter()
+        .map(|r| PipelineRuleStatus {
+            name: (*r).to_string(),
+            enabled: config.enabled && !config.disabled_rules.contains(*r),
+        })
+        .collect();
+
+    PipelineFeed {
+        version: 1,
+        mode: config.mode.as_str().to_string(),
+        interval_secs: config.interval_secs,
+        updated: now_iso,
+        counts,
+        items,
+        lanes: pipeline_lanes,
+        rules,
+    }
+}
+
+pub fn write_pipeline_feed(hub_dir: &Path, feed: &PipelineFeed) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(hub_dir)?;
+    let final_path = hub_dir.join("pipeline.json");
+    let tmp_path = hub_dir.join("pipeline.json.tmp");
+    fs::write(&tmp_path, serde_json::to_string_pretty(feed)?)?;
+    fs::rename(&tmp_path, &final_path)?;
+    Ok(final_path)
+}
 pub fn execute_events(events: &[RoutedEvent], dispatcher: &mut dyn EventDispatcher, dry_run: bool) -> usize {
     if dry_run {
         return 0;
@@ -645,12 +1080,15 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null);
-            let events = evaluate_feeds(&cfg, &mut state, &wip_json, &kargo_json, &[], now_epoch());
+            let now = now_epoch();
+            let events = evaluate_feeds(&cfg, &mut state, &wip_json, &kargo_json, &[], now);
+            let feed = build_pipeline_feed(&cfg, &mut state, &wip_json, &kargo_json, &[], now);
             let mut dispatcher = RealDispatcher {
                 state_root: state_root.clone(),
             };
             let _ = execute_events(&events, &mut dispatcher, args.dry_run);
             if !args.dry_run {
+                let _ = write_pipeline_feed(&config_dir.join("hub"), &feed);
                 state.save(&router_state_dir)?;
             }
             if args.json {
@@ -964,5 +1402,73 @@ mod tests {
         cfg.enabled = true;
         cfg.disabled_rules.insert("pr.ci_red".to_string());
         assert!(evaluate_feeds(&cfg, &mut state, &wip, &Value::Null, &[], 4000).is_empty());
+    }
+
+    #[test]
+    fn pipeline_feed_tracks_stage_transitions_and_writes_atomically() {
+        let cfg = RouterConfig::default();
+        let mut state = RouterState::default();
+        let wip_open = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/widgets",
+                "prs": [{
+                    "number": 42,
+                    "title": "WID-101: Add widget validation",
+                    "state": "OPEN",
+                    "draft": false,
+                    "author": "alice",
+                    "head_sha": "cb0d540",
+                    "ci": { "status": "pass", "checks": [] },
+                    "review_decision": "APPROVED",
+                    "review_stale": false,
+                    "mergeable": "MERGEABLE",
+                    "merge_state": "CLEAN",
+                    "unresolved_total": 0,
+                    "human_said_something": false
+                }]
+            }]
+        });
+
+        let feed1 = build_pipeline_feed(&cfg, &mut state, &wip_open, &Value::Null, &[], 1000);
+        assert_eq!(feed1.items.len(), 1);
+        assert_eq!(feed1.items[0].stage, "queued");
+        assert_eq!(feed1.items[0].key.as_deref(), Some("WID-101"));
+        assert_eq!(feed1.items[0].history.len(), 1);
+
+        // Now PR merges and enters Kargo shipping
+        let wip_merged = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/widgets",
+                "prs": [{
+                    "number": 42,
+                    "title": "WID-101: Add widget validation",
+                    "state": "MERGED",
+                    "draft": false,
+                    "author": "alice"
+                }]
+            }]
+        });
+        let kargo = json!({
+            "prs": [{
+                "repo": "acme/widgets",
+                "number": 42,
+                "merge_commit": "cb0d540",
+                "stages": ["us-dev", "us-stg", "us-prd"],
+                "reached": ["us-dev"],
+                "manual": ["us-prd"],
+                "failed": []
+            }]
+        });
+        let feed2 = build_pipeline_feed(&cfg, &mut state, &wip_merged, &kargo, &[], 1100);
+        assert_eq!(feed2.items[0].stage, "shipping");
+        assert_eq!(feed2.items[0].history.len(), 2);
+        assert_eq!(feed2.items[0].history[0].stage, "queued");
+        assert_eq!(feed2.items[0].history[1].stage, "shipping");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_pipeline_feed(tmp.path(), &feed2).unwrap();
+        assert!(path.exists());
     }
 }

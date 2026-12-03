@@ -71,3 +71,86 @@ Configured via `~/.config/decknix/router.json` (or CLI flags):
 ## 5. Turn Hygiene Rules
 1. **No foreground poll/sleep loops >30s:** Builders and shepherds must never run foreground `while true; do ... sleep ...; done` loops waiting on CI or Gradle. Use background execution (`run_in_background`) so the session prompt returns to idle and can receive `decknix session send` messages immediately.
 2. **Blocked-turn escalation:** When `decknix router` detects a lane in `"working"` state for more than `blocked_turn_secs` with pending messages, it alerts `coordinator` rather than queuing additional work onto the blocked lane.
+
+## 6. Sidebar `Pipeline` Section & `pipeline.json` Schema
+
+### 6.1 Feed File (`~/.config/decknix/hub/pipeline.json`)
+`decknix router tick` writes `~/.config/decknix/hub/pipeline.json` atomically (`pipeline.json.tmp` -> `pipeline.json`):
+
+```json
+{
+  "version": 1,
+  "mode": "shadow",
+  "interval_secs": 60,
+  "updated": "2026-12-03T05:00:00Z",
+  "counts": {
+    "detected": 0,
+    "queued": 1,
+    "claimed": 0,
+    "processing": 2,
+    "waiting-human": 1,
+    "shipping": 1,
+    "done": 1,
+    "blocked": 0
+  },
+  "items": [
+    {
+      "id": "pr:acme/widgets#42",
+      "kind": "pr",
+      "repo": "acme/widgets",
+      "number": 42,
+      "key": "WID-101",
+      "title": "WID-101: Add widget validation",
+      "stage": "shipping",
+      "role": "shipper",
+      "lane": "lane-01",
+      "since": "2026-12-03T04:45:00Z",
+      "entered_stage_at": "2026-12-03T04:55:00Z",
+      "history": [
+        {"stage": "processing", "at": "2026-12-03T04:45:00Z", "by": "builder"},
+        {"stage": "shipping", "at": "2026-12-03T04:55:00Z", "by": "router"}
+      ],
+      "last_event": "pr.merge_ready",
+      "next_action": "merge & watch dev/stg",
+      "blocked_reason": null,
+      "stuck_reason": null,
+      "links": {"url": "https://github.com/acme/widgets/pull/42"}
+    }
+  ],
+  "lanes": [
+    {
+      "tag": "lane-01",
+      "buffer": "*Claude: us/lane-01*",
+      "role": "shipper",
+      "engine": "v8",
+      "state": "working",
+      "since": "2026-12-03T04:50:00Z",
+      "queued": 0
+    }
+  ],
+  "rules": [
+    {"name": "pr.merge_ready", "enabled": true}
+  ]
+}
+```
+
+### 6.2 Stage Vocabulary, Glyphs & Faces
+
+| Stage | Glyph | Face / Colour | Meaning |
+|---|---|---|---|
+| `detected` | `◌` | `#7aa2f7` (dim blue) | Transition noticed by router, not yet dispatched |
+| `queued` | `⏳` | `warning` (amber) | Routed to role/lane; waiting for lane to become idle |
+| `claimed` | `◈` | `#7dcfff` (cyan) | Lane acknowledged message |
+| `processing` | `◐` | `#7aa2f7` (sky-blue) | Builder, shepherd, or verifier actively working |
+| `waiting-human` | `⚑` | `decknix-attention-face` (bold amber) | Waiting on human approval, decision, PAM, or prd promotion |
+| `shipping` | `⇢` | `#73daca` (teal) | Merging, Kargo dev/stg promotion, or verification in flight |
+| `done` | `✓` | `success` / `font-lock-comment-face` | Completed within retention window (default 24h) |
+| `blocked` | `✗` | `error` (bold red) | Blocked on CI failure, failed Kargo stage, conflict, or stuck lane |
+
+### 6.3 Sidebar Rendering & Row Actions (`deckmacs-sidebar-pipeline.el`)
+- **Pure cache read:** Reads `~/.config/decknix/hub/pipeline.json` only when file mtime changes; never spawns subprocesses or blocks Emacs. Corrupt or unreadable JSON renders an inline notice (`⚠ Pipeline feed unreadable`) while the rest of `*Agent Sidebar*` renders normally.
+- **Staleness warning:** When `now - updated > 2 * interval_secs`, the section header renders `Pipeline · stale <age>` in `warning` face.
+- **Collapsed summary:** Header always includes non-zero stage counts (`Pipeline (5 · q:1 proc:2 ⚑:1 ship:1)`), visible even when the section is folded with `TAB`.
+- **Transition trail & flash:** Items whose `history` has >= 2 stages show `prev → stage` and a `✦` marker for 60 seconds after `entered_stage_at` without stealing window focus.
+- **Row actions:** `RET` jumps to the lane buffer (or opens URL), `o` opens PR/card URL, `i` opens `*Pipeline Item: <id>*` event history, `n` nudges the lane (human-confirmed), and `p` toggles a router rule.
+

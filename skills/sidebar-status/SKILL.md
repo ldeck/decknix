@@ -26,6 +26,7 @@ Monitor warnings (`⚠ Kargo stale...`)    `~/.config/decknix/hub/meta.json`
 TeamCity branch / PR builds              `~/.config/decknix/hub/teamcity-builds.json`
 `WIP` authored PRs (open & merged)       `~/.config/decknix/hub/github-wip.json`
 `WIP` live sessions & lanes              `decknix session list --live`
+`Pipeline` (stages, transitions, lanes)  `~/.config/decknix/hub/pipeline.json`
 `Reviews` (PRs awaiting review)          `~/.config/decknix/hub/github-reviews.json`
 `Tasks` (`In progress` / `To pick up`)   `~/.config/decknix/hub/jira-tasks.json`
 `Tokens` (model quota & auth status)     `~/.config/decknix/hub/token-quotas.json`
