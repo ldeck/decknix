@@ -162,10 +162,37 @@ in {
         };
       } // optionalAttrs (config.decknix.ai.claude.enable or false) {
         claude = {
-          org = mkDefault "core";
-          description = mkDefault "Claude Code";
-          check = mkDefault "claude auth status >/dev/null 2>&1";
+          org = mkDefault "ai";
+          description = mkDefault "Claude Code (Anthropic OAuth)";
+          check = mkDefault "claude auth status 2>/dev/null | jq -e '.loggedIn == true' >/dev/null 2>&1";
           login = mkDefault "claude auth login";
+        };
+      } // optionalAttrs (config.decknix.ai.pi.enable or false) {
+        pi-codex = {
+          org = mkDefault "ai";
+          description = mkDefault "OpenAI Codex (via Pi auth.json)";
+          check = mkDefault "jq -e '.\"openai-codex\".access != null and (.\"openai-codex\".expires // 0) > (now * 1000)' ~/.pi/agent/auth.json >/dev/null 2>&1";
+          login = mkDefault "pi";
+        };
+        vertex = {
+          org = mkDefault "ai";
+          description = mkDefault "Google Cloud Vertex AI (ADC for Gemini)";
+          check = mkDefault "gcloud auth application-default print-access-token >/dev/null 2>&1";
+          login = mkDefault "gcloud auth application-default login";
+        };
+      } // optionalAttrs (config.decknix.ai.antigravity.enable or false) {
+        antigravity = {
+          org = mkDefault "ai";
+          description = mkDefault "Google Antigravity CLI (agy)";
+          check = mkDefault "test -d ~/.gemini/antigravity-cli";
+          login = mkDefault "agy acp --login";
+        };
+      } // optionalAttrs (config.decknix.cli.auggie.enable or false) {
+        auggie = {
+          org = mkDefault "ai";
+          description = mkDefault "Augment Code CLI (auggie)";
+          check = mkDefault "test -f ~/.augment/session.json";
+          login = mkDefault "auggie --login";
         };
       };
     }
