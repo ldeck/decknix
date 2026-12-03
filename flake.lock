@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796254864,
-        "narHash": "sha256-aMnP3y2RdnYbVYHQxXV/bVZw+qodFOzgRUK2IKwI5Wg=",
+        "lastModified": 1796260406,
+        "narHash": "sha256-sbt9y/6dRejwByMVM2NYjPSJacwjlfSbUG5OiSOqNPg=",
         "owner": "ldeck",
         "repo": "deckmacs",
-        "rev": "84dc5532a955492b3e4964108561d2f1ba413a4c",
+        "rev": "2263f83020df699b90b7e327f34d0775ffe3593e",
         "type": "github"
       },
       "original": {
