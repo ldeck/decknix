@@ -86,8 +86,8 @@ impl Default for CycleTimeouts {
     }
 }
 
-const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
-const PID_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
+const PID_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Quote S as an Emacs Lisp string literal.
 pub fn lisp_string(s: &str) -> String {
@@ -365,13 +365,21 @@ impl RealEnv {
 
 impl CycleEnv for RealEnv {
     fn eval(&mut self, expr: &str, timeout: Duration) -> Option<String> {
-        let out = std::process::Command::new("timeout")
-            .arg(timeout.as_secs().max(1).to_string())
-            .args(["emacsclient", "-s", "server", "-e", expr])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let run_once = || {
+            let out = std::process::Command::new("timeout")
+                .arg(timeout.as_secs().max(1).to_string())
+                .args(["emacsclient", "-s", "server", "-e", expr])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        run_once().or_else(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            run_once()
+        })
     }
 
     fn kickstart(&mut self) -> bool {

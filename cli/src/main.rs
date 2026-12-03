@@ -1638,8 +1638,12 @@ fn run_switch(
     let agents_before = if !dry_run { snapshot_launch_agents() } else { HashMap::new() };
 
     let mut cmd = Command::new("sudo");
-    cmd.current_dir(&config_dir)
-        .arg("darwin-rebuild").arg(action)
+    cmd.current_dir(&config_dir);
+    if cycling {
+        cmd.arg("--preserve-env=DECKNIX_CYCLING_EMACS")
+            .env("DECKNIX_CYCLING_EMACS", "1");
+    }
+    cmd.arg("darwin-rebuild").arg(action)
         .arg("--flake").arg(".#default")
         .arg("--impure");
 
