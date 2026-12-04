@@ -96,19 +96,19 @@ pub const ENGINES: &[EngineRoom] = &[
     },
     EngineRoom {
         name: "vertex",
-        aliases: &["v12-vertex", "argon"],
+        aliases: &["v12-vertex", "neon", "carbon", "argon"],
         agent: "pi",
-        model: "google-vertex/gemini-4-argon:high",
+        model: "google-vertex/gemini-4-neon:high",
         mode: None,
-        description: "Quota-free flagship on GCP Vertex AI (Gemini 4 Argon)",
+        description: "Quota-free flagship on GCP Vertex AI (Gemini 4 Neon)",
     },
     EngineRoom {
         name: "vertex-fast",
-        aliases: &["v6-vertex", "neon"],
+        aliases: &["v6-vertex", "hydrogen"],
         agent: "pi",
-        model: "google-vertex/gemini-4-neon",
+        model: "google-vertex/gemini-4-hydrogen",
         mode: None,
-        description: "Quota-free fast workhorse on GCP Vertex AI (Gemini 4 Neon)",
+        description: "Quota-free fast workhorse on GCP Vertex AI (Gemini 4 Hydrogen)",
     },
     EngineRoom {
         name: "utility",
@@ -167,9 +167,9 @@ pub fn resolve_engine_model_for_agent(engine: &EngineRoom, lane_agent: Option<&s
         }
     } else if is_pi && engine.agent != "pi" {
         match engine.name {
-            "flagship" => "google-vertex/gemini-4-argon:high",
+            "flagship" => "google-vertex/gemini-4-neon:high",
             "workhorse" => "openai-codex/gpt-6.2-sol",
-            "fast" => "google-vertex/gemini-4-neon",
+            "fast" => "google-vertex/gemini-4-hydrogen",
             _ => engine.model,
         }
     } else {
@@ -641,9 +641,9 @@ pub fn cmd_spawn(
         if let Some((limit_reached, week_pct)) = claude_quota_status() {
             if limit_reached {
                 let vmodel = if model.as_deref().map(|m| m.contains("opus")).unwrap_or(false) {
-                    "google-vertex/gemini-4-argon:high"
+                    "google-vertex/gemini-4-neon:high"
                 } else {
-                    "google-vertex/gemini-4-neon"
+                    "google-vertex/gemini-4-hydrogen"
                 };
                 if !json_out {
                     eprintln!("note: claude weekly quota reached (100%); failing over spawn to pi ({})", vmodel);
