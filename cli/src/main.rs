@@ -21,6 +21,7 @@ mod login;
 mod onboarding;
 mod brew;
 mod router;
+mod llm;
 mod secrets;
 
 // 1. Static Core Commands
@@ -116,6 +117,11 @@ enum Commands {
     Router {
         #[command(subcommand)]
         action: router::RouterAction,
+    },
+    /// Continuous local LLM distillation, corpus harvesting, and shadow confidence tracking
+    Llm {
+        #[command(subcommand)]
+        action: llm::LlmAction,
     },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
@@ -2452,6 +2458,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Router { action }) => {
             let code = router::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Llm { action }) => {
+            let code = llm::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }

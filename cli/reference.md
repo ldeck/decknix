@@ -27,6 +27,7 @@ Commands:
   doctor              Verify decknix health or scan for leftover artifacts (--leftovers)
   brew                Read-only Homebrew audit helper (classifies leaves and casks as duplicate, migratable, or keep)
   router              Model-free event router for role-specialised agent lanes (shipper, shepherd, builder, verifier, coordinator)
+  llm                 Continuous local LLM distillation, corpus harvesting, and shadow confidence tracking
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1548,6 +1549,97 @@ Usage: decknix router daemon [OPTIONS]
 Options:
       --interval <INTERVAL>
           Poll interval in seconds (default from router.json, or 60s)
+
+  -h, --help
+          Print help
+```
+
+## `decknix llm`
+
+```text
+Continuous local LLM distillation, corpus harvesting, and shadow confidence tracking
+
+Usage: decknix llm <COMMAND>
+
+Commands:
+  harvest      Harvest secret-scrubbed training pairs from PR reviews, dispatch receipts, and transcripts
+  status       Show local LLM server health, corpus counts, and per-task shadow confidence
+  eval-record  Record a shadow evaluation or local offload result and refresh llm-confidence.json
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix llm harvest`
+
+```text
+Harvest secret-scrubbed training pairs from PR reviews, dispatch receipts, and transcripts
+
+Usage: decknix llm harvest [OPTIONS]
+
+Options:
+      --since-days <SINCE_DAYS>
+          Only scan transcripts modified within the last N days (default: 30)
+
+          [default: 30]
+
+      --max-transcripts <MAX_TRANSCRIPTS>
+          Maximum number of recent transcript files per provider to scan
+
+          [default: 80]
+
+      --json
+          Output JSON summary
+
+  -h, --help
+          Print help
+```
+
+## `decknix llm status`
+
+```text
+Show local LLM server health, corpus counts, and per-task shadow confidence
+
+Usage: decknix llm status [OPTIONS]
+
+Options:
+      --json
+          Output JSON summary
+
+  -h, --help
+          Print help
+```
+
+## `decknix llm eval-record`
+
+```text
+Record a shadow evaluation or local offload result and refresh llm-confidence.json
+
+Usage: decknix llm eval-record [OPTIONS] --task <TASK>
+
+Options:
+      --task <TASK>
+          Task name (e.g. turn-classifier, pr-review, shepherd-triage, shipper-gate)
+
+      --agree
+          Whether the local LLM decision agreed with the frontier teacher / human
+
+      --tokens <TOKENS>
+          Estimated cloud tokens saved / offloaded on this evaluation
+
+          [default: 0]
+
+      --teacher <TEACHER>
+          Frontier teacher model compared against (e.g. claude-opus-5-5, gemini-4-neon)
+
+          [default: frontier]
+
+      --adapter <ADAPTER>
+          Active local adapter version (e.g. decknix-llm-v20261204)
+
+      --json
+          Output JSON summary
 
   -h, --help
           Print help

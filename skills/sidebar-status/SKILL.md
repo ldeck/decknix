@@ -30,6 +30,7 @@ TeamCity branch / PR builds              `~/.config/decknix/hub/teamcity-builds.
 `Reviews` (PRs awaiting review)          `~/.config/decknix/hub/github-reviews.json`
 `Tasks` (`In progress` / `To pick up`)   `~/.config/decknix/hub/jira-tasks.json`
 `Tokens` (model quota & auth status)     `~/.config/decknix/hub/token-quotas.json`
+`Tokens` (local `decknix-llm` status)    `~/.config/decknix/hub/llm-confidence.json`
 
 ## 2. Checking Deployments (`ship queue`, red/failed stages, Kargo & TeamCity)
 
