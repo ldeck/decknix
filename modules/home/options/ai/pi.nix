@@ -53,6 +53,15 @@ in {
         sessions get them too.  A value already set in the environment wins.
       '';
     };
+
+    models = mkOption {
+      type = types.attrs;
+      default = {};
+      description = ''
+        Custom provider definitions merged into `~/.pi/agent/models.json'
+        (e.g. `{ providers.decknix-llm = { baseUrl = "http://127.0.0.1:11480/v1"; ... }; }').
+      '';
+    };
   };
 
   config = mkIf cfg.enable {
@@ -94,6 +103,26 @@ in {
         else
           ${pkgs.coreutils}/bin/rm -f "$TMP"
           echo "  [pi-settings] WARNING: failed to update $PI_SETTINGS (left unchanged)" >&2
+        fi
+      '');
+
+    home.activation.pi-models = mkIf (cfg.models != {})
+      (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        PI_MODELS="$HOME/.pi/agent/models.json"
+        ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$PI_MODELS")"
+        [ -f "$PI_MODELS" ] || echo '{}' > "$PI_MODELS"
+        TMP="$(${pkgs.coreutils}/bin/mktemp)"
+        if ${pkgs.jq}/bin/jq --argjson seed ${escapeShellArg (builtins.toJSON cfg.models)} \
+             '. * $seed' "$PI_MODELS" > "$TMP"; then
+          if ${pkgs.diffutils}/bin/cmp -s "$TMP" "$PI_MODELS"; then
+            ${pkgs.coreutils}/bin/rm -f "$TMP"
+          else
+            $DRY_RUN_CMD ${pkgs.coreutils}/bin/mv "$TMP" "$PI_MODELS"
+            echo "  [pi-models] Merged custom providers into $PI_MODELS"
+          fi
+        else
+          ${pkgs.coreutils}/bin/rm -f "$TMP"
+          echo "  [pi-models] WARNING: failed to update $PI_MODELS (left unchanged)" >&2
         fi
       '');
   };

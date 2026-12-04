@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_BASE_MODEL: &str = "llama.cpp/qwen3-coder-30b-a3b";
+pub const DEFAULT_BASE_MODEL: &str = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11480";
+pub const DEFAULT_PORT: u16 = 11480;
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 95.0;
 pub const DEFAULT_MIN_SAMPLES: usize = 30;
 pub const ROLLING_WINDOW_SAMPLES: usize = 50;
@@ -26,10 +27,77 @@ pub const ROLLING_WINDOW_SAMPLES: usize = 50;
 pub enum LlmAction {
     /// Harvest secret-scrubbed training pairs from PR reviews, dispatch receipts, and transcripts
     Harvest(HarvestArgs),
+    /// Train a local MLX LoRA adapter on Apple Silicon from harvested datasets
+    Train(TrainArgs),
+    /// Serve the base model (and active LoRA adapter if trained) via OpenAI-compatible mlx_lm.server
+    Serve(ServeArgs),
+    /// Run a shadow evaluation batch against the live local server over valid.jsonl
+    ShadowEval(ShadowEvalArgs),
     /// Show local LLM server health, corpus counts, and per-task shadow confidence
     Status(StatusArgs),
     /// Record a shadow evaluation or local offload result and refresh llm-confidence.json
     EvalRecord(EvalRecordArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct TrainArgs {
+    /// Hugging Face MLX base model to fine-tune
+    #[arg(long, default_value = DEFAULT_BASE_MODEL)]
+    pub model: String,
+
+    /// Number of LoRA training iterations
+    #[arg(long, default_value_t = 400)]
+    pub iters: u32,
+
+    /// Training batch size
+    #[arg(long, default_value_t = 2)]
+    pub batch_size: u32,
+
+    /// Number of transformer layers to apply LoRA adapters to
+    #[arg(long, default_value_t = 8)]
+    pub num_layers: u32,
+
+    /// Skip running `harvest` before training
+    #[arg(long)]
+    pub no_harvest: bool,
+
+    /// Print the training command without executing it
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ServeArgs {
+    /// Hugging Face MLX base model to serve
+    #[arg(long, default_value = DEFAULT_BASE_MODEL)]
+    pub model: String,
+
+    /// Bind host (default: 127.0.0.1)
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Bind port (default: 11480)
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    pub port: u16,
+
+    /// Print the server command without executing it
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ShadowEvalArgs {
+    /// Maximum number of validation examples to evaluate
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+
+    /// Filter to a single task (e.g. turn-classifier)
+    #[arg(long)]
+    pub task: Option<String>,
+
+    /// Output JSON summary
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -750,6 +818,145 @@ fn print_status(feed: &LlmConfidenceFeed) {
     }
 }
 
+fn llm_venv_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    home.join(".local/share/decknix/llm-venv")
+}
+
+/// Resolve the active adapter name from `<llm_dir>/adapters/current` symlink, if trained.
+pub fn active_adapter_name(llm_dir: &Path) -> Option<String> {
+    let cur = llm_dir.join("adapters/current");
+    if !cur.join("adapters.safetensors").exists() && !cur.exists() {
+        return None;
+    }
+    let resolved = fs::read_link(&cur).unwrap_or(cur);
+    resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(String::from)
+}
+
+/// Build arguments for `mlx_lm.lora` training. Pure.
+pub fn build_train_args(
+    model: &str,
+    datasets_dir: &Path,
+    adapter_out: &Path,
+    iters: u32,
+    batch_size: u32,
+    num_layers: u32,
+) -> Vec<String> {
+    vec![
+        "-m".to_string(),
+        "mlx_lm.lora".to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--train".to_string(),
+        "--data".to_string(),
+        datasets_dir.to_string_lossy().into_owned(),
+        "--adapter-path".to_string(),
+        adapter_out.to_string_lossy().into_owned(),
+        "--iters".to_string(),
+        iters.to_string(),
+        "--batch-size".to_string(),
+        batch_size.to_string(),
+        "--num-layers".to_string(),
+        num_layers.to_string(),
+        "--grad-checkpoint".to_string(),
+    ]
+}
+
+/// Build arguments for `mlx_lm.server`. Pure.
+pub fn build_serve_args(
+    model: &str,
+    host: &str,
+    port: u16,
+    adapter_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        "mlx_lm.server".to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--host".to_string(),
+        host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    if let Some(ad) = adapter_dir {
+        if ad.join("adapters.safetensors").exists() {
+            args.push("--adapter-path".to_string());
+            args.push(ad.to_string_lossy().into_owned());
+        }
+    }
+    args
+}
+
+fn ensure_mlx_venv(venv_dir: &Path) -> anyhow::Result<PathBuf> {
+    let py = venv_dir.join("bin/python");
+    let check_ok = py.exists()
+        && std::process::Command::new(&py)
+            .args(["-c", "import mlx_lm"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if check_ok {
+        return Ok(py);
+    }
+    if let Some(parent) = venv_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    eprintln!(
+        "decknix llm: bootstrapping isolated mlx-lm environment at {}...",
+        venv_dir.display()
+    );
+    let mk = std::process::Command::new("uv")
+        .args(["venv", &venv_dir.to_string_lossy()])
+        .status()?;
+    if !mk.success() {
+        anyhow::bail!("uv venv failed creating {}", venv_dir.display());
+    }
+    let inst = std::process::Command::new("uv")
+        .args([
+            "pip",
+            "install",
+            "--python",
+            &py.to_string_lossy(),
+            "mlx-lm",
+        ])
+        .status()?;
+    if !inst.success() {
+        anyhow::bail!("uv pip install mlx-lm failed");
+    }
+    Ok(py)
+}
+
+fn update_current_adapter_symlink(adapters_dir: &Path, version_name: &str) -> anyhow::Result<()> {
+    let link_path = adapters_dir.join("current");
+    let tmp_link = adapters_dir.join("current.tmp");
+    let _ = fs::remove_file(&tmp_link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(version_name, &tmp_link)?;
+    fs::rename(&tmp_link, &link_path)?;
+    Ok(())
+}
+
+fn restart_local_llm_agent_if_loaded() {
+    let uid = unsafe { libc::getuid() };
+    let label = format!("gui/{uid}/org.nixos.decknix-local-llm");
+    let loaded = std::process::Command::new("launchctl")
+        .args(["print", &label])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if loaded {
+        let _ = std::process::Command::new("launchctl")
+            .args(["kickstart", "-k", &label])
+            .status();
+    }
+}
+
 pub fn run(action: LlmAction) -> anyhow::Result<i32> {
     let (hub_dir, state_root, llm_dir, claude_dir, pi_dir) = default_paths();
     let endpoint = std::env::var("LLAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string());
@@ -790,13 +997,214 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
             };
 
             let evals = load_evals(&evals_path);
-            let feed =
+            let mut feed =
                 compute_confidence_feed(corpus, &by_task, &evals, &endpoint, server_online, now);
+            if let Some(ad) = active_adapter_name(&llm_dir) {
+                feed.adapter = ad;
+            }
             write_confidence_feed(&hub_dir, &feed)?;
 
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&feed)?);
             } else {
+                print_status(&feed);
+            }
+            Ok(0)
+        }
+        LlmAction::Train(args) => {
+            if !args.no_harvest && !args.dry_run {
+                let _ = run(LlmAction::Harvest(HarvestArgs {
+                    since_days: 30,
+                    max_transcripts: 80,
+                    json: false,
+                }))?;
+            }
+            let datasets_dir = llm_dir.join("datasets");
+            let adapters_dir = llm_dir.join("adapters");
+            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
+                .unwrap_or_else(chrono::Utc::now);
+            let ver = format!("decknix-llm-v{}", dt.format("%Y%m%d-%H%M"));
+            let out_dir = adapters_dir.join(&ver);
+            let train_args = build_train_args(
+                &args.model,
+                &datasets_dir,
+                &out_dir,
+                args.iters,
+                args.batch_size,
+                args.num_layers,
+            );
+            if args.dry_run {
+                println!("python {}", train_args.join(" "));
+                return Ok(0);
+            }
+            if !datasets_dir.join("train.jsonl").exists() {
+                anyhow::bail!("no train.jsonl found; run `decknix llm harvest` first");
+            }
+            fs::create_dir_all(&out_dir)?;
+            let py = ensure_mlx_venv(&llm_venv_dir())?;
+            eprintln!("decknix llm: training adapter {ver} on {}...", args.model);
+            let status = std::process::Command::new(&py)
+                .args(&train_args)
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("mlx_lm.lora exited with {:?}", status.code());
+            }
+            update_current_adapter_symlink(&adapters_dir, &ver)?;
+            restart_local_llm_agent_if_loaded();
+
+            if let Some(mut feed) = fs::read_to_string(hub_dir.join("llm-confidence.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<LlmConfidenceFeed>(&s).ok())
+            {
+                feed.adapter = ver.clone();
+                feed.base_model = args.model;
+                write_confidence_feed(&hub_dir, &feed)?;
+            }
+            println!("decknix llm: trained and activated adapter {ver}");
+            Ok(0)
+        }
+        LlmAction::Serve(args) => {
+            let cur_adapter = llm_dir.join("adapters/current");
+            let serve_args =
+                build_serve_args(&args.model, &args.host, args.port, Some(&cur_adapter));
+            if args.dry_run {
+                println!("python {}", serve_args.join(" "));
+                return Ok(0);
+            }
+            let py = ensure_mlx_venv(&llm_venv_dir())?;
+            eprintln!(
+                "decknix llm: serving {} on http://{}:{}/v1",
+                args.model, args.host, args.port
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = std::process::Command::new(&py).args(&serve_args).exec();
+                return Err(err.into());
+            }
+            #[cfg(not(unix))]
+            {
+                let status = std::process::Command::new(&py).args(&serve_args).status()?;
+                Ok(status.code().unwrap_or(1))
+            }
+        }
+        LlmAction::ShadowEval(args) => {
+            if !server_online {
+                eprintln!(
+                    "decknix llm: local server at {} is offline. Start it with: launchctl kickstart -k gui/$(id -u)/org.nixos.decknix-local-llm (or `decknix llm serve`)",
+                    endpoint
+                );
+                return Ok(1);
+            }
+            let valid_path = llm_dir.join("datasets/valid.jsonl");
+            let raw = fs::read_to_string(&valid_path)
+                .map_err(|_| anyhow::anyhow!("missing {}; run `decknix llm harvest` first", valid_path.display()))?;
+            let adapter = active_adapter_name(&llm_dir).unwrap_or_else(|| "none (base)".to_string());
+            let mut ran = 0usize;
+            let mut agreed = 0usize;
+
+            for line in raw.lines() {
+                if ran >= args.limit {
+                    break;
+                }
+                let Ok(ex) = serde_json::from_str::<TrainingExample>(line) else {
+                    continue;
+                };
+                if let Some(ref tf) = args.task {
+                    if &ex.task != tf {
+                        continue;
+                    }
+                }
+                if ex.messages.len() < 3 {
+                    continue;
+                }
+                let payload = json!({
+                    "model": DEFAULT_BASE_MODEL,
+                    "temperature": 0.0,
+                    "max_tokens": 256,
+                    "messages": [
+                        {"role": ex.messages[0].role, "content": ex.messages[0].content},
+                        {"role": ex.messages[1].role, "content": ex.messages[1].content}
+                    ]
+                });
+                let url = format!("{}/v1/chat/completions", endpoint.trim_end_matches('/'));
+                let out = std::process::Command::new("curl")
+                    .args([
+                        "-sS",
+                        "--max-time",
+                        "45",
+                        "-H",
+                        "Content-Type: application/json",
+                        "-d",
+                        &payload.to_string(),
+                        &url,
+                    ])
+                    .output();
+                let Ok(out) = out else { continue };
+                if !out.status.success() {
+                    continue;
+                }
+                let Ok(resp) = serde_json::from_slice::<Value>(&out.stdout) else {
+                    continue;
+                };
+                let got = resp
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let expected = ex.messages[2].content.trim();
+                let is_agree = match (
+                    serde_json::from_str::<Value>(got),
+                    serde_json::from_str::<Value>(expected),
+                ) {
+                    (Ok(g), Ok(e)) => {
+                        if let (Some(gs), Some(es)) = (g.get("state"), e.get("state")) {
+                            gs == es
+                        } else if let (Some(gv), Some(ev)) = (g.get("verdict"), e.get("verdict")) {
+                            gv == ev
+                        } else {
+                            g == e
+                        }
+                    }
+                    _ => got.eq_ignore_ascii_case(expected),
+                };
+                let est_tokens = (ex.messages[1].content.len() + ex.messages[2].content.len()) as u64 / 4;
+                append_eval(
+                    &evals_path,
+                    &EvalRecord {
+                        ts: now,
+                        task: ex.task,
+                        teacher: ex.teacher,
+                        adapter: adapter.clone(),
+                        agree: is_agree,
+                        tokens_saved: est_tokens,
+                    },
+                )?;
+                ran += 1;
+                if is_agree {
+                    agreed += 1;
+                }
+            }
+            let prev: Option<LlmConfidenceFeed> = fs::read_to_string(hub_dir.join("llm-confidence.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let corpus = prev.as_ref().map(|p| p.corpus.clone()).unwrap_or_default();
+            let mut by_task = BTreeMap::new();
+            if let Some(p) = prev {
+                for t in p.tasks {
+                    by_task.insert(t.name, t.examples);
+                }
+            }
+            let evals = load_evals(&evals_path);
+            let mut feed =
+                compute_confidence_feed(corpus, &by_task, &evals, &endpoint, server_online, now);
+            feed.adapter = adapter;
+            write_confidence_feed(&hub_dir, &feed)?;
+
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&feed)?);
+            } else {
+                println!("Shadow eval completed: {agreed}/{ran} agreed.");
                 print_status(&feed);
             }
             Ok(0)
@@ -949,5 +1357,26 @@ mod tests {
 
         let written = write_confidence_feed(tmp.path(), &feed).unwrap();
         assert!(written.exists());
+    }
+
+    #[test]
+    fn train_and_serve_args_wire_mlx_and_adapter() {
+        let tmp = tempdir().unwrap();
+        let ds = tmp.path().join("datasets");
+        let ad = tmp.path().join("adapters/current");
+        let t_args = build_train_args(DEFAULT_BASE_MODEL, &ds, &ad, 400, 2, 8);
+        assert!(t_args.contains(&"mlx_lm.lora".to_string()));
+        assert!(t_args.contains(&"--grad-checkpoint".to_string()));
+
+        // Without adapters.safetensors, serve omits --adapter-path
+        let s_base = build_serve_args(DEFAULT_BASE_MODEL, "127.0.0.1", 11480, Some(&ad));
+        assert!(s_base.contains(&"mlx_lm.server".to_string()));
+        assert!(!s_base.contains(&"--adapter-path".to_string()));
+
+        // With adapters.safetensors present, serve includes --adapter-path
+        fs::create_dir_all(&ad).unwrap();
+        fs::write(ad.join("adapters.safetensors"), b"ok").unwrap();
+        let s_tuned = build_serve_args(DEFAULT_BASE_MODEL, "127.0.0.1", 11480, Some(&ad));
+        assert!(s_tuned.contains(&"--adapter-path".to_string()));
     }
 }

@@ -93,6 +93,6 @@ Meanwhile, Apple Silicon workstations (48 GB+ unified memory) already hold thous
 
 ## 4. Rollout Phases
 
-- **Phase 1 (this change):** Specification, `decknix llm harvest | status | eval-record` with secret scrubbing, atomic `llm-confidence.json`, and `*Agent Sidebar*` `Tokens` + `*Token Usage*` integration.
-- **Phase 2:** Nix-packaged `mlx-lm` trainer (`decknix llm train`), weekly `launchd` training timer, and `llama-server` LaunchAgent (`decknix.services.localLlm`).
-- **Phase 3:** Live shadow evaluator hooked into `decknix router` and `/review-service-pr` fast-path, with automatic promotion/demotion gates.
+- **Phase 1 (done):** Specification, `decknix llm harvest | status | eval-record` with secret scrubbing, atomic `llm-confidence.json`, and `*Agent Sidebar*` `Tokens` + `*Token Usage*` integration.
+- **Phase 2 (done):** `decknix llm train` (isolated `uv` `mlx-lm` LoRA training on Apple Silicon with atomic `adapters/current` symlink), `decknix llm serve` (`mlx_lm.server` OpenAI-compatible server on `:11480`), `decknix llm shadow-eval`, `decknix.services.localLlm` Darwin LaunchAgents (`org.nixos.decknix-local-llm` on-demand, daily 06:30 harvest, optional weekly Sunday 03:00 retrain), and `decknix.ai.pi.models` registering `decknix-llm` in `~/.pi/agent/models.json`.
+- **Phase 3 (next):** Live shadow evaluator hooked into `decknix router` and `/review-service-pr` fast-path, with automatic promotion/demotion gates.

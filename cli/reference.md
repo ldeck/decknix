@@ -1563,6 +1563,9 @@ Usage: decknix llm <COMMAND>
 
 Commands:
   harvest      Harvest secret-scrubbed training pairs from PR reviews, dispatch receipts, and transcripts
+  train        Train a local MLX LoRA adapter on Apple Silicon from harvested datasets
+  serve        Serve the base model (and active LoRA adapter if trained) via OpenAI-compatible mlx_lm.server
+  shadow-eval  Run a shadow evaluation batch against the live local server over valid.jsonl
   status       Show local LLM server health, corpus counts, and per-task shadow confidence
   eval-record  Record a shadow evaluation or local offload result and refresh llm-confidence.json
 
@@ -1588,6 +1591,97 @@ Options:
           Maximum number of recent transcript files per provider to scan
 
           [default: 80]
+
+      --json
+          Output JSON summary
+
+  -h, --help
+          Print help
+```
+
+## `decknix llm train`
+
+```text
+Train a local MLX LoRA adapter on Apple Silicon from harvested datasets
+
+Usage: decknix llm train [OPTIONS]
+
+Options:
+      --model <MODEL>
+          Hugging Face MLX base model to fine-tune
+
+          [default: mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit]
+
+      --iters <ITERS>
+          Number of LoRA training iterations
+
+          [default: 400]
+
+      --batch-size <BATCH_SIZE>
+          Training batch size
+
+          [default: 2]
+
+      --num-layers <NUM_LAYERS>
+          Number of transformer layers to apply LoRA adapters to
+
+          [default: 8]
+
+      --no-harvest
+          Skip running `harvest` before training
+
+      --dry-run
+          Print the training command without executing it
+
+  -h, --help
+          Print help
+```
+
+## `decknix llm serve`
+
+```text
+Serve the base model (and active LoRA adapter if trained) via OpenAI-compatible mlx_lm.server
+
+Usage: decknix llm serve [OPTIONS]
+
+Options:
+      --model <MODEL>
+          Hugging Face MLX base model to serve
+
+          [default: mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit]
+
+      --host <HOST>
+          Bind host (default: 127.0.0.1)
+
+          [default: 127.0.0.1]
+
+      --port <PORT>
+          Bind port (default: 11480)
+
+          [default: 11480]
+
+      --dry-run
+          Print the server command without executing it
+
+  -h, --help
+          Print help
+```
+
+## `decknix llm shadow-eval`
+
+```text
+Run a shadow evaluation batch against the live local server over valid.jsonl
+
+Usage: decknix llm shadow-eval [OPTIONS]
+
+Options:
+      --limit <LIMIT>
+          Maximum number of validation examples to evaluate
+
+          [default: 20]
+
+      --task <TASK>
+          Filter to a single task (e.g. turn-classifier)
 
       --json
           Output JSON summary
