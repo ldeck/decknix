@@ -94,6 +94,10 @@ pub struct RouterConfig {
     pub active_end_hour: u32,
     /// Maximum concurrent builder lanes per repository (Lachlan: 1).
     pub max_builders_per_repo: u32,
+    /// Default coordinator tag target (avoids ambiguity when multiple coordinators are live, e.g. `coordinator,hx,us`).
+    pub default_coordinator: String,
+    /// Optional repo substring -> coordinator tag target map (e.g. `experiment-nix-platform -> helix,nix,rea-integration`).
+    pub repo_coordinators: BTreeMap<String, String>,
     pub disabled_rules: BTreeSet<String>,
 }
 
@@ -108,6 +112,8 @@ impl Default for RouterConfig {
             active_start_hour: 7,
             active_end_hour: 19,
             max_builders_per_repo: 1,
+            default_coordinator: "coordinator".to_string(),
+            repo_coordinators: BTreeMap::new(),
             disabled_rules: BTreeSet::new(),
         }
     }
@@ -351,6 +357,33 @@ pub fn effective_target_for(mode: RouterMode, intended_role: &str) -> String {
     }
 }
 
+pub fn resolve_coordinator_target(config: &RouterConfig, subject: &str) -> String {
+    let lower = subject.to_ascii_lowercase();
+    for (pattern, target) in &config.repo_coordinators {
+        if !pattern.is_empty() && lower.contains(&pattern.to_ascii_lowercase()) {
+            return target.clone();
+        }
+    }
+    if config.default_coordinator.trim().is_empty() {
+        "coordinator".to_string()
+    } else {
+        config.default_coordinator.clone()
+    }
+}
+
+pub fn effective_target_for_subject(
+    config: &RouterConfig,
+    intended_role: &str,
+    subject: &str,
+) -> String {
+    let role = effective_target_for(config.mode, intended_role);
+    if role == "coordinator" {
+        resolve_coordinator_target(config, subject)
+    } else {
+        role
+    }
+}
+
 /// Evaluate hub feeds + live lanes and return newly triggered `RoutedEvent`s.
 pub fn evaluate_feeds(
     config: &RouterConfig,
@@ -377,7 +410,7 @@ pub fn evaluate_feeds(
             return;
         }
         state.record(rule_id, &subject, &token, now);
-        let eff = effective_target_for(config.mode, intended_role);
+        let eff = effective_target_for_subject(config, intended_role, &subject);
         let formatted_msg = if config.mode == RouterMode::Shadow && intended_role != "coordinator" {
             format!("[SHADOW ROUTER -> {}] {}", intended_role, raw_msg)
         } else {
@@ -1773,5 +1806,23 @@ mod tests {
         assert_eq!(*feed.counts.get("shipping").unwrap_or(&99), 0);
         assert!(feed.items.is_empty());
         assert!(feed.kargo_warning.as_deref().unwrap_or("").contains("decknix login kargo"));
+    }
+
+    #[test]
+    fn repo_coordinators_and_default_coordinator_avoid_ambiguous_target() {
+        let mut cfg = RouterConfig::default();
+        cfg.mode = RouterMode::Shadow;
+        cfg.default_coordinator = "coordinator,hx,us".to_string();
+        cfg.repo_coordinators
+            .insert("experiment-nix-platform".to_string(), "helix,nix,rea-integration".to_string());
+
+        assert_eq!(
+            effective_target_for_subject(&cfg, "shepherd", "acme/experiment-nix-platform#30"),
+            "helix,nix,rea-integration"
+        );
+        assert_eq!(
+            effective_target_for_subject(&cfg, "shipper", "acme/widgets#42"),
+            "coordinator,hx,us"
+        );
     }
 }
