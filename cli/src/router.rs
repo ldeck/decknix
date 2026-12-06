@@ -208,6 +208,8 @@ pub struct PipelineFeed {
     pub mode: String,
     pub interval_secs: u64,
     pub updated: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kargo_warning: Option<String>,
     pub counts: BTreeMap<String, usize>,
     pub items: Vec<PipelineItem>,
     pub lanes: Vec<PipelineLane>,
@@ -569,9 +571,12 @@ pub fn evaluate_feeds(
         }
     }
 
-    // 2. Scan kargo-stages.json
+    // 2. Scan kargo-stages.json (skip stale/expired-auth entries)
     if let Some(prs) = kargo_json.get("prs").and_then(Value::as_array) {
         for entry in prs {
+            if entry.get("stale").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
             let repo = entry.get("repo").and_then(Value::as_str).unwrap_or("");
             let num = entry.get("number").and_then(Value::as_u64).unwrap_or(0);
             let commit = entry
@@ -781,6 +786,15 @@ pub fn build_pipeline_feed(
                 let human_said = pr.get("human_said_something").and_then(Value::as_bool).unwrap_or(false);
 
                 let kentry = kargo_by_pr.get(&pr_ref.to_ascii_lowercase()).copied();
+                let kentry_stale = kentry
+                    .and_then(|ke| ke.get("stale"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if pr_state == "MERGED" && kentry_stale {
+                    // Kargo auth/poll failed for this repo; do not fabricate phantom `shipping` rows
+                    // from empty `reached: []`.
+                    continue;
+                }
                 let (stage, role, last_event, next_action, blocked_reason, stuck_reason) =
                     if pr_state == "MERGED" {
                         if let Some(ke) = kentry {
@@ -1064,11 +1078,25 @@ pub fn build_pipeline_feed(
         })
         .collect();
 
+    let kargo_warning = kargo_json
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(|s| {
+            if s.to_ascii_lowercase().contains("login expired") {
+                "Kargo login expired (run `decknix login kargo`)".to_string()
+            } else {
+                s.chars().take(80).collect()
+            }
+        });
+
     PipelineFeed {
         version: 1,
         mode: config.mode.as_str().to_string(),
         interval_secs: config.interval_secs,
         updated: now_iso,
+        kargo_warning,
         counts,
         items,
         lanes: pipeline_lanes,
@@ -1709,5 +1737,41 @@ mod tests {
         assert!(!cfg.is_quiet_hour(10));
         assert!(cfg.is_quiet_hour(21));
         assert_eq!(cfg.effective_mode_at(21), RouterMode::Shadow);
+    }
+
+    #[test]
+    fn stale_kargo_entries_do_not_flood_pipeline_shipping() {
+        let cfg = RouterConfig::default();
+        let mut state = RouterState::default();
+        let wip = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/widgets",
+                "prs": [{
+                    "number": 429,
+                    "state": "MERGED",
+                    "draft": false,
+                    "author": "alice",
+                    "title": "US-1: Fix thing",
+                    "updated": "2026-12-03T01:00:00Z"
+                }]
+            }]
+        });
+        let kargo = json!({
+            "errors": ["login expired, run `decknix login kargo`"],
+            "prs": [{
+                "repo": "acme/widgets",
+                "number": 429,
+                "merge_commit": "abc",
+                "stages": ["us-dev", "us-stg", "us-prd"],
+                "reached": [],
+                "stale": true
+            }]
+        });
+        assert!(evaluate_feeds(&cfg, &mut state, &wip, &kargo, &[], 5000).is_empty());
+        let feed = build_pipeline_feed(&cfg, &mut state, &wip, &kargo, &[], 5000);
+        assert_eq!(*feed.counts.get("shipping").unwrap_or(&99), 0);
+        assert!(feed.items.is_empty());
+        assert!(feed.kargo_warning.as_deref().unwrap_or("").contains("decknix login kargo"));
     }
 }

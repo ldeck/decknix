@@ -520,7 +520,7 @@ pub fn classify_failure(message: &str) -> KargoFailure {
 /// The error recorded for a failed call: an expired login says what to run.
 pub fn failure_message(kind: KargoFailure, raw: &str) -> String {
     match kind {
-        KargoFailure::Auth => format!("login expired, run `kargo login --sso` ({})",
+        KargoFailure::Auth => format!("login expired, run `decknix login kargo` ({})",
                                       raw.chars().take(120).collect::<String>()),
         _ => raw.to_string(),
     }
@@ -1077,7 +1077,7 @@ mod tests {
                    error refreshing token: error refreshing token; please use `kargo login` to re-authenticate";
         assert_eq!(classify_failure(raw), KargoFailure::Auth);
         assert_eq!(classify_failure("rpc error: code = Unauthenticated desc = 401"), KargoFailure::Auth);
-        assert!(failure_message(KargoFailure::Auth, raw).starts_with("login expired, run `kargo login --sso`"));
+        assert!(failure_message(KargoFailure::Auth, raw).starts_with("login expired, run `decknix login kargo`"));
     }
 
     #[test]
