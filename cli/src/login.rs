@@ -236,6 +236,7 @@ pub fn run(args: &LoginArgs) -> i32 {
     }
 
     let mut failed = 0;
+    let mut refresh_hub = false;
     for st in to_login {
         println!(
             "==> Logging in to {} ({}: {})...",
@@ -254,9 +255,37 @@ pub fn run(args: &LoginArgs) -> i32 {
         let verified = interactive_ok && run_check_cmd(&spec.check);
         if verified {
             println!("  \x1b[32m✓\x1b[0m {} authenticated", st.name);
+            if matches!(
+                st.name.as_str(),
+                "kargo" | "gh" | "atlassian" | "gcloud" | "claude" | "pi-codex" | "vertex"
+            ) {
+                refresh_hub = true;
+            }
         } else {
             eprintln!("  \x1b[31m✗\x1b[0m {} login failed or did not verify", st.name);
             failed += 1;
+        }
+    }
+
+    if refresh_hub {
+        let uid = unsafe { libc::getuid() };
+        let label = format!("gui/{uid}/org.nixos.decknix-hub");
+        let loaded = Command::new("launchctl")
+            .args(["print", &label])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if loaded {
+            let _ = Command::new("launchctl")
+                .args(["kickstart", "-k", &label])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            println!("  ↻ Triggered fresh decknix-hub poll (org.nixos.decknix-hub)");
         }
     }
 

@@ -739,10 +739,29 @@ pub async fn poll_kargo(config: &KargoConfig, dir: &Path,
         let mut pr = pr_stages(repo, *number, merge, &infos, policies.get(&repo.project),
                                |rev| answers.get(rev).copied().flatten());
         if pr.verified_at.is_some() {
-            if let Some(last) = repo.stages.last().and_then(|s| infos.get(&repo.kargo_stage(s))) {
+            let prev_verified = previous.and_then(|p| {
+                p.prs.iter().find(|e| {
+                    !e.stale
+                        && e.repo.eq_ignore_ascii_case(&pr.repo)
+                        && e.number == pr.number
+                        && e.region == pr.region
+                        && e.reached.len() == repo.stages.len()
+                })
+            }).and_then(|e| e.verified_at.clone());
+            if let Some(ts) = prev_verified {
+                pr.verified_at = Some(ts);
+            } else if let Some(last) = repo.stages.last().and_then(|s| infos.get(&repo.kargo_stage(s))) {
+                // `history' is newest-first: stop once a freight no longer contains `merge'.
                 for (rev, _) in &last.history {
-                    if !answers.contains_key(rev) {
-                        answers.insert(rev.clone(), revision_contains(&repo.repo, merge, rev).await);
+                    let ans = if let Some(&cached) = answers.get(rev) {
+                        cached
+                    } else {
+                        let res = revision_contains(&repo.repo, merge, rev).await;
+                        answers.insert(rev.clone(), res);
+                        res
+                    };
+                    if ans == Some(false) {
+                        break;
                     }
                 }
                 pr.verified_at = first_verified(last, |rev| answers.get(rev).copied().flatten());
