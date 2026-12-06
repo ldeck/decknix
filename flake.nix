@@ -195,6 +195,16 @@
             config.home-manager.sharedModules = [{
               nixpkgs.overlays = [ llvmTestFixOverlay setproctitleTestFixOverlay unstableOverlay self.overlays.default ];
             }];
+
+            # When a path home-manager now manages already exists as a real
+            # file it did not create (a pre-adoption copy, e.g. the hand-written
+            # ~/.config/decknix/logins.json that predated decknix.cli.logins),
+            # activation's checkLinkTargets aborts the whole switch rather than
+            # clobber it. Move the colliding file aside to <name>.hmbak instead,
+            # so a first-adoption collision is a warning and a backup, not a
+            # failed switch. Preferred over per-file `force = true`, which would
+            # silently overwrite on every switch and hide genuine drift.
+            config.home-manager.backupFileExtension = "hmbak";
           };
         };
 
