@@ -171,6 +171,12 @@ pub struct KargoPr {
     /// Why this merge needs no deploy, when it changes no runtime file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_deploy: Option<String>,
+    /// Failing post-merge push workflow name when no freight reached the first stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_failed: Option<String>,
+    /// HTML URL of the failing post-merge push workflow run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_failed_url: Option<String>,
 }
 
 /// What one Kargo stage says about its current freight.
@@ -360,6 +366,8 @@ where
         stale: false,
         as_of: None,
         no_deploy: None,
+        build_failed: None,
+        build_failed_url: None,
     }
 }
 
@@ -780,6 +788,11 @@ pub async fn poll_kargo(config: &KargoConfig, dir: &Path,
                                             config.no_deploy_after_hours, now).await;
             if pr.no_deploy.is_some() {
                 pr.verified_at = merged_at.clone();
+            } else if pr.reached.is_empty() && pr.failed.is_empty() {
+                if let Some((wf, url)) = failed_push_build(&repo.repo, merge).await {
+                    pr.build_failed = Some(wf);
+                    pr.build_failed_url = Some(url);
+                }
             }
         }
         let mut pr = settle_entry(pr, trusted, previous, now);
@@ -800,6 +813,62 @@ pub async fn poll_kargo(config: &KargoConfig, dir: &Path,
         errors,
         stale: stale_repos(&failed_repos, previous, now),
     }
+}
+
+/// Parse `GET /repos/{repo}/actions/runs?head_sha={sha}&event=push` for a
+/// failing post-merge build/publish workflow run.  Prefers runs whose name
+/// mentions build/push/deploy/release/publish over auxiliary push workflows.
+pub fn parse_failed_push_run(v: &Value) -> Option<(String, String)> {
+    let runs = v.get("workflow_runs").and_then(Value::as_array)?;
+    let failed: Vec<(String, String)> = runs
+        .iter()
+        .filter(|r| {
+            r.get("status").and_then(Value::as_str) == Some("completed")
+                && matches!(
+                    r.get("conclusion").and_then(Value::as_str),
+                    Some("failure" | "timed_out" | "startup_failure")
+                )
+        })
+        .filter_map(|r| {
+            let name = r.get("name").and_then(Value::as_str)?.to_string();
+            let url = r.get("html_url").and_then(Value::as_str).unwrap_or("").to_string();
+            Some((name, url))
+        })
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    const BUILD_HINTS: [&str; 5] = ["build", "push", "deploy", "release", "publish"];
+    failed
+        .iter()
+        .find(|(n, _)| {
+            let low = n.to_ascii_lowercase();
+            BUILD_HINTS.iter().any(|h| low.contains(h))
+        })
+        .cloned()
+        .or_else(|| failed.into_iter().next())
+}
+
+/// Check GitHub Actions push runs for MERGE in REPO when no Kargo stage holds it yet.
+async fn failed_push_build(repo: &str, merge: &str) -> Option<(String, String)> {
+    let path = format!("repos/{repo}/actions/runs?head_sha={merge}&event=push&per_page=10");
+    let out = tokio::time::timeout(
+        crate::GH_TIMEOUT,
+        Command::new("gh")
+            .args(["api", &path])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    parse_failed_push_run(&val)
 }
 
 /// Why PR (REPO's merge MERGE at MERGED_AT) needs no deploy, or None.
@@ -1222,5 +1291,21 @@ mod tests {
         assert!(serde_json::to_value(entry(1, &[], None)).unwrap().get("no_deploy").is_none());
         let c: KargoConfig = serde_json::from_value(json!({"repos": []})).unwrap();
         assert_eq!(c.no_deploy_after_hours, 6);
+    }
+
+    #[test]
+    fn parse_failed_push_run_prefers_build_workflow_failures() {
+        let v = json!({
+            "workflow_runs": [
+                {"name": "Dependency Submission", "status": "completed", "conclusion": "success", "html_url": "https://gh/1"},
+                {"name": "Metrics Lint", "status": "completed", "conclusion": "failure", "html_url": "https://gh/2"},
+                {"name": "Build", "status": "completed", "conclusion": "failure", "html_url": "https://gh/3"}
+            ]
+        });
+        assert_eq!(parse_failed_push_run(&v), Some(("Build".into(), "https://gh/3".into())));
+        let green = json!({"workflow_runs": [
+            {"name": "Build", "status": "completed", "conclusion": "success", "html_url": "https://gh/4"}
+        ]});
+        assert_eq!(parse_failed_push_run(&green), None);
     }
 }

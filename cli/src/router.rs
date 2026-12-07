@@ -618,6 +618,26 @@ pub fn evaluate_feeds(
                 .unwrap_or("unknown");
             let subject = format!("{}#{}", repo, num);
 
+            if let Some(wf) = entry.get("build_failed").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let run_url = entry
+                    .get("build_failed_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                push_event(
+                    "kargo.build_failed",
+                    subject.clone(),
+                    format!("commit:{}:build:{}", commit, wf),
+                    "coordinator",
+                    format!(
+                        "[router: kargo.build_failed] {} post-merge build `{}` failed at commit {}{}. No Kargo freight was produced.",
+                        subject,
+                        wf,
+                        commit,
+                        if run_url.is_empty() { String::new() } else { format!(" ({})", run_url) }
+                    ),
+                );
+            }
+
             let failed: Vec<&str> = entry
                 .get("failed")
                 .and_then(Value::as_array)
@@ -732,6 +752,7 @@ const ALL_RULES: &[&str] = &[
     "pr.ci_red",
     "pr.changes_requested",
     "pr.approval_dismissed",
+    "kargo.build_failed",
     "kargo.dev_stg_reverify",
     "kargo.stage_failed",
     "kargo.prd_ready",
@@ -831,6 +852,14 @@ pub fn build_pipeline_feed(
                 let (stage, role, last_event, next_action, blocked_reason, stuck_reason) =
                     if pr_state == "MERGED" {
                         if let Some(ke) = kentry {
+                            let build_failed = ke
+                                .get("build_failed")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let no_deploy = ke
+                                .get("no_deploy")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
                             let failed: Vec<&str> = ke
                                 .get("failed")
                                 .and_then(Value::as_array)
@@ -851,7 +880,18 @@ pub fn build_pipeline_feed(
                                 .and_then(Value::as_array)
                                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                                 .unwrap_or_default();
-                            if !failed.is_empty() {
+                            if no_deploy.is_some() {
+                                ("done", "shipper", "pr.merged", "no deploy needed", None, None)
+                            } else if let Some(wf) = build_failed {
+                                (
+                                    "blocked",
+                                    "coordinator",
+                                    "kargo.build_failed",
+                                    "fix failing post-merge build",
+                                    Some(format!("post-merge `{}` failed (no freight)", wf)),
+                                    None,
+                                )
+                            } else if !failed.is_empty() {
                                 (
                                     "blocked",
                                     "verifier",
@@ -871,13 +911,29 @@ pub fn build_pipeline_feed(
                                         None,
                                     )
                                 } else {
+                                    let no_freight_stuck = if reached.is_empty() {
+                                        pr.get("updated")
+                                            .and_then(Value::as_str)
+                                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                            .map(|dt| now - dt.timestamp())
+                                            .filter(|&age| age >= 2700)
+                                            .map(|age| {
+                                                if age >= 3600 {
+                                                    format!("no freight built after {}h", age / 3600)
+                                                } else {
+                                                    format!("no freight built after {}m", age / 60)
+                                                }
+                                            })
+                                    } else {
+                                        None
+                                    };
                                     (
                                         "shipping",
                                         "shipper",
                                         "kargo.promoting",
                                         "watch Kargo verification",
                                         None,
-                                        None,
+                                        no_freight_stuck,
                                     )
                                 }
                             } else {
@@ -1824,5 +1880,71 @@ mod tests {
             effective_target_for_subject(&cfg, "shipper", "acme/widgets#42"),
             "coordinator,hx,us"
         );
+    }
+
+    #[test]
+    fn kargo_build_failed_blocks_pipeline_and_no_freight_after_45m_warns_stuck() {
+        let mut cfg = RouterConfig::default();
+        cfg.mode = RouterMode::Active;
+        let mut state = RouterState::default();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T03:30:00Z")
+            .unwrap()
+            .timestamp();
+        let wip = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/monolith",
+                "prs": [
+                    {
+                        "number": 22578,
+                        "state": "MERGED",
+                        "draft": false,
+                        "author": "alice",
+                        "title": "US-372: Fix address",
+                        "updated": "2026-12-06T23:53:58Z"
+                    },
+                    {
+                        "number": 22579,
+                        "state": "MERGED",
+                        "draft": false,
+                        "author": "alice",
+                        "title": "US-373: Slow build",
+                        "updated": "2026-12-07T01:00:00Z"
+                    }
+                ]
+            }]
+        });
+        let kargo = json!({
+            "prs": [
+                {
+                    "repo": "acme/monolith",
+                    "number": 22578,
+                    "merge_commit": "88854d3",
+                    "stages": ["us-dev", "us-stg", "us-prd"],
+                    "reached": [],
+                    "build_failed": "Build",
+                    "build_failed_url": "https://github.com/acme/monolith/actions/runs/47718930258"
+                },
+                {
+                    "repo": "acme/monolith",
+                    "number": 22579,
+                    "merge_commit": "9999999",
+                    "stages": ["us-dev", "us-stg", "us-prd"],
+                    "reached": []
+                }
+            ]
+        });
+        let ev = evaluate_feeds(&cfg, &mut state, &wip, &kargo, &[], now);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].rule_id, "kargo.build_failed");
+        assert!(ev[0].message.contains("47718930258"));
+
+        let feed = build_pipeline_feed(&cfg, &mut state, &wip, &kargo, &[], now);
+        let it1 = feed.items.iter().find(|i| i.number == Some(22578)).unwrap();
+        assert_eq!(it1.stage, "blocked");
+        assert!(it1.blocked_reason.as_deref().unwrap_or("").contains("Build"));
+        let it2 = feed.items.iter().find(|i| i.number == Some(22579)).unwrap();
+        assert_eq!(it2.stage, "shipping");
+        assert!(it2.stuck_reason.as_deref().unwrap_or("").contains("no freight built after 2h"));
     }
 }
