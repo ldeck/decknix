@@ -24,8 +24,8 @@ Meanwhile, Apple Silicon workstations (48 GB+ unified memory) already hold thous
    - **Mandatory Secret Scrubbing:** Every harvested record passes through a deterministic secret scrubber before hitting disk (redacting GitHub tokens `ghp_`/`gho_`/`ghs_`/`github_pat_`, Slack tokens `xox[pboa]-`, Google API keys `AIza...`, Anthropic keys `sk-ant-...`, OpenAI keys `sk-...`, Atlassian tokens `ATATT...`, Bearer tokens, and private key blocks).
 
 2. **Local LoRA Fine-Tuning (`decknix llm train` - Phase 2):**
-   - Base model: `Qwen3-Coder-30B-A3B-Instruct` (4-bit MLX / Q4_K_M GGUF, ~18 GB RAM) or `Qwen3-14B-Instruct` (~9 GB RAM).
-   - Trainer: `mlx_lm.lora` (weekly scheduled `launchd` job on quiet hours / manual trigger) producing versioned adapters `decknix-llm-v<YYYYMMDD>` and fused GGUF weights served by `llama-server` on `127.0.0.1:11480`.
+   - Default base model: `mlx-community/Qwen3-8B-4bit` (~4.6 GB once-off download, ~5.5 GB runtime RAM, ~100 tok/s on Apple Silicon; optional override via `--model` for `Qwen3-14B-4bit` or `Qwen3-Coder-30B-A3B-Instruct-4bit`).
+   - Trainer: `mlx_lm.lora` (weekly scheduled `launchd` job on quiet hours / manual trigger) producing versioned LoRA adapters `decknix-llm-v<YYYYMMDD>` (~20–80 MB each) served directly by `mlx_lm.server` on `127.0.0.1:11480`.
    - Recency weighting: samples from the last 14 days and from newer teacher generations receive higher sampling weight so `decknix-llm` keeps pace as frontier models improve.
 
 3. **Shadow Evaluation & Confidence Gate (`decknix llm eval-record` / `shadow` mode):**

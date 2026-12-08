@@ -138,9 +138,9 @@ pub const ENGINES: &[EngineRoom] = &[
         name: "local",
         aliases: &["v0", "zero-token", "llama", "mlx", "decknix-llm"],
         agent: "pi",
-        model: "decknix-llm/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+        model: "decknix-llm/mlx-community/Qwen3-8B-4bit",
         mode: None,
-        description: "Zero-token local Apple Silicon MLX LLM (decknix-llm on :11480)",
+        description: "Zero-token local Apple Silicon MLX LLM (decknix-llm Qwen3-8B on :11480)",
     },
 ];
 

@@ -1610,7 +1610,7 @@ Options:
       --model <MODEL>
           Hugging Face MLX base model to fine-tune
 
-          [default: mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit]
+          [default: mlx-community/Qwen3-8B-4bit]
 
       --iters <ITERS>
           Number of LoRA training iterations
@@ -1648,7 +1648,7 @@ Options:
       --model <MODEL>
           Hugging Face MLX base model to serve
 
-          [default: mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit]
+          [default: mlx-community/Qwen3-8B-4bit]
 
       --host <HOST>
           Bind host (default: 127.0.0.1)

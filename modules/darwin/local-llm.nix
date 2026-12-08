@@ -25,7 +25,7 @@ in
 
     model = mkOption {
       type = types.str;
-      default = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit";
+      default = "mlx-community/Qwen3-8B-4bit";
       description = "Hugging Face MLX model id served on localhost and adapted via `decknix llm train`.";
     };
 

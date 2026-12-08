@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_BASE_MODEL: &str = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit";
+pub const DEFAULT_BASE_MODEL: &str = "mlx-community/Qwen3-8B-4bit";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11480";
 pub const DEFAULT_PORT: u16 = 11480;
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 95.0;
