@@ -228,11 +228,40 @@ pub fn freight_revision(item: &Value, repo: Option<&str>) -> Option<String> {
     let images = item.get("images").and_then(Value::as_array);
     let revision = |i: &Value| i.pointer("/annotations/org.opencontainers.image.revision")
         .and_then(Value::as_str).filter(|s| is_sha(s)).map(str::to_string);
-    if let Some(rev) = repo.and_then(|r| images.into_iter().flatten()
-        .filter(|i| image_source_is(i, r)).find_map(revision)) {
+    let created_ts = |i: &Value| -> i64 {
+        i.pointer("/annotations/org.opencontainers.image.created")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp())
+            .unwrap_or(0)
+    };
+    let tag_major = |i: &Value| -> u64 {
+        i.get("tag")
+            .and_then(Value::as_str)
+            .and_then(|t| t.split('.').next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let pick_newest = |imgs: Vec<&Value>| -> Option<String> {
+        imgs.into_iter()
+            .enumerate()
+            .filter_map(|(idx, i)| {
+                revision(i).map(|rev| ((created_ts(i), tag_major(i), std::cmp::Reverse(idx)), rev))
+            })
+            .max_by_key(|(k, _)| *k)
+            .map(|(_, rev)| rev)
+    };
+    if let Some(rev) = repo.and_then(|r| {
+        let matching: Vec<&Value> = images
+            .into_iter()
+            .flatten()
+            .filter(|i| image_source_is(i, r))
+            .collect();
+        pick_newest(matching)
+    }) {
         return Some(rev);
     }
-    if let Some(rev) = images.into_iter().flatten().find_map(revision) {
+    if let Some(rev) = pick_newest(images.into_iter().flatten().collect()) {
         return Some(rev);
     }
     let suffix = |s: &str| s.rsplit(['-', '.']).next()
@@ -1307,5 +1336,35 @@ mod tests {
             {"name": "Build", "status": "completed", "conclusion": "success", "html_url": "https://gh/4"}
         ]});
         assert_eq!(parse_failed_push_run(&green), None);
+    }
+
+    #[test]
+    fn freight_revision_prefers_newest_image_when_repo_bundles_retired_image() {
+        // Real shape of Warehouse/monolith-outbox: retired datastore image first (Sept),
+        // active postgres image second (Dec).
+        let item = json!({
+            "images": [
+                {
+                    "tag": "250.0.0-0ec84b6851b8919ce552fa06a4ab0eaa6441a86c",
+                    "annotations": {
+                        "org.opencontainers.image.source": "https://github.com/UpsideRealty/nct-monolith-outbox",
+                        "org.opencontainers.image.created": "2026-09-07T02:54:22.247Z",
+                        "org.opencontainers.image.revision": "0ec84b6851b8919ce552fa06a4ab0eaa6441a86c"
+                    }
+                },
+                {
+                    "tag": "447.0.0-e353d26b6f075ff42337382705c71e28f2513ee1",
+                    "annotations": {
+                        "org.opencontainers.image.source": "https://github.com/UpsideRealty/nct-monolith-outbox",
+                        "org.opencontainers.image.created": "2026-12-09T01:03:27.000Z",
+                        "org.opencontainers.image.revision": "e353d26b6f075ff42337382705c71e28f2513ee1"
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            freight_revision(&item, Some("UpsideRealty/nct-monolith-outbox")).as_deref(),
+            Some("e353d26b6f075ff42337382705c71e28f2513ee1")
+        );
     }
 }

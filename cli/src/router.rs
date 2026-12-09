@@ -18,6 +18,47 @@ pub enum RouterAction {
     Status(RouterStatusArgs),
     /// Run the event router continuously at a fixed poll interval
     Daemon(RouterDaemonArgs),
+    /// Acknowledge or snooze a PR/stage alert so it stops re-firing until state changes or expiry
+    Ack(RouterAckArgs),
+    /// List or prune active acknowledgements
+    Acks(RouterAcksArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RouterAckArgs {
+    /// Subject (`owner/repo#N` or `owner/repo:stage`)
+    pub subject: String,
+
+    /// Optional rule ID to scope the acknowledgement (e.g. `pr.approved_with_comments`, `kargo.prd_ready`)
+    #[arg(long)]
+    pub rule: Option<String>,
+
+    /// Optional head SHA / commit to scope the acknowledgement
+    #[arg(long)]
+    pub sha: Option<String>,
+
+    /// Optional Kargo stage name (e.g. `au-prd`, `uk-prd`) to mark not-applicable / snoozed
+    #[arg(long)]
+    pub stage: Option<String>,
+
+    /// Short reason for the acknowledgement (e.g. "rendered chart identical", "non-blocking nit replied")
+    #[arg(long, default_value = "acknowledged")]
+    pub reason: String,
+
+    /// Snooze duration (`24h`, `7d`, `forever`; default: `forever` until SHA/state changes)
+    #[arg(long, default_value = "forever")]
+    pub until: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RouterAcksArgs {
+    /// Remove an acknowledgement matching this subject (or `all` to clear all)
+    #[arg(long)]
+    pub clear: Option<String>,
+
+    /// Output JSON format
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -98,6 +139,10 @@ pub struct RouterConfig {
     pub default_coordinator: String,
     /// Optional repo substring -> coordinator tag target map (e.g. `experiment-nix-platform -> helix,nix,rea-integration`).
     pub repo_coordinators: BTreeMap<String, String>,
+    /// Optional allow-list of GitHub orgs (e.g. `["acme-org"]`); when non-empty, repos outside these orgs are ignored.
+    pub allowed_orgs: Vec<String>,
+    /// Optional exact `owner/repo` exclusions ignored by both router alerts and `pipeline.json`.
+    pub excluded_repos: BTreeSet<String>,
     pub disabled_rules: BTreeSet<String>,
 }
 
@@ -114,8 +159,27 @@ impl Default for RouterConfig {
             max_builders_per_repo: 1,
             default_coordinator: "coordinator".to_string(),
             repo_coordinators: BTreeMap::new(),
+            allowed_orgs: Vec::new(),
+            excluded_repos: BTreeSet::new(),
             disabled_rules: BTreeSet::new(),
         }
+    }
+}
+
+impl RouterConfig {
+    pub fn repo_in_scope(&self, repo: &str) -> bool {
+        let trimmed = repo.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.excluded_repos.iter().any(|r| r.eq_ignore_ascii_case(trimmed)) {
+            return false;
+        }
+        if self.allowed_orgs.is_empty() {
+            return true;
+        }
+        let owner = trimmed.split('/').next().unwrap_or("");
+        self.allowed_orgs.iter().any(|o| o.eq_ignore_ascii_case(owner))
     }
 }
 
@@ -222,6 +286,71 @@ pub struct PipelineFeed {
     pub rules: Vec<PipelineRuleStatus>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterAck {
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+}
+
+impl RouterAck {
+    pub fn is_active(&self, now: i64) -> bool {
+        self.expires_at.map(|e| now < e).unwrap_or(true)
+    }
+
+    pub fn matches(&self, subject: &str, rule: Option<&str>, sha: Option<&str>, stage: Option<&str>, now: i64) -> bool {
+        if !self.is_active(now) {
+            return false;
+        }
+        let subj_match = self.subject.eq_ignore_ascii_case(subject)
+            || subject.to_ascii_lowercase().starts_with(&format!("{}:", self.subject.to_ascii_lowercase()));
+        if !subj_match {
+            return false;
+        }
+        if let Some(ref r) = self.rule {
+            if rule.map(|x| !r.eq_ignore_ascii_case(x)).unwrap_or(true) {
+                return false;
+            }
+        }
+        if let Some(ref s) = self.sha {
+            if sha.map(|x| !s.eq_ignore_ascii_case(x) && !x.starts_with(s.as_str())).unwrap_or(true) {
+                return false;
+            }
+        }
+        if let Some(ref st) = self.stage {
+            if stage.map(|x| !st.eq_ignore_ascii_case(x)).unwrap_or(true) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn parse_snooze_duration(spec: &str) -> Option<i64> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "forever" || s == "none" {
+        return None;
+    }
+    if let Some(h) = s.strip_suffix('h').and_then(|v| v.parse::<i64>().ok()) {
+        return Some(h * 3600);
+    }
+    if let Some(d) = s.strip_suffix('d').and_then(|v| v.parse::<i64>().ok()) {
+        return Some(d * 86400);
+    }
+    if let Some(m) = s.strip_suffix('m').and_then(|v| v.parse::<i64>().ok()) {
+        return Some(m * 60);
+    }
+    s.parse::<i64>().ok()
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RouterState {
@@ -229,6 +358,8 @@ pub struct RouterState {
     pub seen: BTreeMap<String, (String, i64)>,
     /// Key `"<item_id>"` -> persisted `PipelineItem` (for stage transition history and 24h `done` retention)
     pub items: BTreeMap<String, PipelineItem>,
+    /// Explicit acknowledgements / snoozes set via `decknix router ack`
+    pub acks: Vec<RouterAck>,
 }
 
 impl RouterState {
@@ -249,18 +380,18 @@ impl RouterState {
         Ok(())
     }
 
-    pub fn should_fire(&self, rule_id: &str, subject: &str, token: &str, now: i64, cooldown: i64) -> bool {
+    /// Fire once per distinct `(rule_id, subject, token)` — never repeat every
+    /// 30 minutes while the underlying state token is unchanged!
+    pub fn should_fire(&self, rule_id: &str, subject: &str, token: &str, _now: i64, _cooldown: i64) -> bool {
         let key = format!("{}|{}", rule_id, subject);
         match self.seen.get(&key) {
             None => true,
-            Some((prev_tok, prev_at)) => {
-                if prev_tok != token {
-                    true
-                } else {
-                    now - *prev_at >= cooldown
-                }
-            }
+            Some((prev_tok, _prev_at)) => prev_tok != token,
         }
+    }
+
+    pub fn is_acked(&self, subject: &str, rule: Option<&str>, sha: Option<&str>, stage: Option<&str>, now: i64) -> bool {
+        self.acks.iter().any(|a| a.matches(subject, rule, sha, stage, now))
     }
 
     pub fn record(&mut self, rule_id: &str, subject: &str, token: &str, now: i64) {
@@ -402,6 +533,11 @@ pub fn evaluate_feeds(
         .and_then(Value::as_str)
         .unwrap_or("");
 
+    let acks_snapshot = state.acks.clone();
+    let is_acked = |subject: &str, rule: Option<&str>, sha: Option<&str>, stage: Option<&str>| -> bool {
+        acks_snapshot.iter().any(|a| a.matches(subject, rule, sha, stage, now))
+    };
+
     let mut push_event = |rule_id: &str, subject: String, token: String, intended_role: &str, raw_msg: String| {
         if config.disabled_rules.contains(rule_id) {
             return;
@@ -432,6 +568,9 @@ pub fn evaluate_feeds(
     if let Some(repos) = wip_json.get("repos").and_then(Value::as_array) {
         for repo_obj in repos {
             let repo_name = repo_obj.get("repo").and_then(Value::as_str).unwrap_or("");
+            if !config.repo_in_scope(repo_name) {
+                continue;
+            }
             let Some(prs) = repo_obj.get("prs").and_then(Value::as_array) else {
                 continue;
             };
@@ -483,8 +622,24 @@ pub fn evaluate_feeds(
                     .get("unresolved_total")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let human_unres = pr
+                    .get("human_unresolved")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let bot_unres_raw = pr
+                    .get("bot_unresolved")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let human_said = pr
                     .get("human_said_something")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let i_replied_last = pr
+                    .get("i_replied_last")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let needs_reply = pr
+                    .get("needs_reply")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let has_approvers = pr
@@ -492,6 +647,12 @@ pub fn evaluate_feeds(
                     .and_then(Value::as_array)
                     .map(|a| !a.is_empty())
                     .unwrap_or(false);
+                let has_actionable_comments = if i_replied_last && !needs_reply && human_unres == 0 && bot_unres_raw == 0 {
+                    // Threads already replied to and awaiting external resolution (e.g. non-blocking nits).
+                    false
+                } else {
+                    unres > 0 || human_said || needs_reply
+                };
 
                 // Rule A: pr.merge_ready -> shipper
                 let is_clean_merge_ready = decision == "APPROVED"
@@ -503,31 +664,35 @@ pub fn evaluate_feeds(
                     && !human_said;
 
                 if is_clean_merge_ready {
-                    push_event(
-                        "pr.merge_ready",
-                        subject.clone(),
-                        format!("sha:{}", head_sha),
-                        "shipper",
-                        format!(
-                            "[router: pr.merge_ready] {} is approved, green, and clean at {}. Re-check live state, check for freezes/incidents, and merge & ship per policy.",
-                            url, head_sha
-                        ),
-                    );
+                    if !is_acked(&subject, Some("pr.merge_ready"), Some(head_sha), None) {
+                        push_event(
+                            "pr.merge_ready",
+                            subject.clone(),
+                            format!("sha:{}", head_sha),
+                            "shipper",
+                            format!(
+                                "[router: pr.merge_ready] {} is approved, green, and clean at {}. Re-check live state, check for freezes/incidents, and merge & ship per policy.",
+                                url, head_sha
+                            ),
+                        );
+                    }
                 } else if (decision == "APPROVED" || (has_approvers && decision != "REVIEW_REQUIRED"))
                     && !review_stale
-                    && (unres > 0 || human_said)
+                    && has_actionable_comments
                 {
                     // Rule B: pr.approved_with_comments -> shepherd
-                    push_event(
-                        "pr.approved_with_comments",
-                        subject.clone(),
-                        format!("sha:{}:unres:{}:said:{}", head_sha, unres, human_said),
-                        "shepherd",
-                        format!(
-                            "[router: pr.approved_with_comments] {} is approved with {} unresolved thread(s). Classify blocking vs follow-up per policy, reply/resolve, then ship.",
-                            url, unres
-                        ),
-                    );
+                    if !is_acked(&subject, Some("pr.approved_with_comments"), Some(head_sha), None) {
+                        push_event(
+                            "pr.approved_with_comments",
+                            subject.clone(),
+                            format!("sha:{}:unres:{}:said:{}", head_sha, unres, human_said),
+                            "shepherd",
+                            format!(
+                                "[router: pr.approved_with_comments] {} is approved with {} unresolved thread(s). Classify blocking vs follow-up per policy, reply/resolve, then ship.",
+                                url, unres
+                            ),
+                        );
+                    }
                 }
 
                 // Rule C: pr.ci_red -> shepherd
@@ -604,13 +769,21 @@ pub fn evaluate_feeds(
         }
     }
 
-    // 2. Scan kargo-stages.json (skip stale/expired-auth entries)
+    // 2. Scan kargo-stages.json (skip stale/expired-auth entries, out-of-scope repos,
+    //    and collapse failures / prd_ready by `(repo, stage)` to eliminate per-PR floods).
     if let Some(prs) = kargo_json.get("prs").and_then(Value::as_array) {
+        // Grouped maps: `(repo, stage)` -> `(Vec<pr_number>, newest_commit)`
+        let mut failed_groups: BTreeMap<(String, String), (Vec<u64>, String)> = BTreeMap::new();
+        let mut prd_ready_groups: BTreeMap<(String, String), (Vec<u64>, String)> = BTreeMap::new();
+
         for entry in prs {
             if entry.get("stale").and_then(Value::as_bool).unwrap_or(false) {
                 continue;
             }
             let repo = entry.get("repo").and_then(Value::as_str).unwrap_or("");
+            if !config.repo_in_scope(repo) {
+                continue;
+            }
             let num = entry.get("number").and_then(Value::as_u64).unwrap_or(0);
             let commit = entry
                 .get("merge_commit")
@@ -619,56 +792,22 @@ pub fn evaluate_feeds(
             let subject = format!("{}#{}", repo, num);
 
             if let Some(wf) = entry.get("build_failed").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                let run_url = entry
-                    .get("build_failed_url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                push_event(
-                    "kargo.build_failed",
-                    subject.clone(),
-                    format!("commit:{}:build:{}", commit, wf),
-                    "coordinator",
-                    format!(
-                        "[router: kargo.build_failed] {} post-merge build `{}` failed at commit {}{}. No Kargo freight was produced.",
-                        subject,
-                        wf,
-                        commit,
-                        if run_url.is_empty() { String::new() } else { format!(" ({})", run_url) }
-                    ),
-                );
-            }
-
-            let failed: Vec<&str> = entry
-                .get("failed")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            if !failed.is_empty() {
-                let any_prd = failed.iter().any(|s| s.contains("prd"));
-                if any_prd {
+                if !is_acked(&subject, Some("kargo.build_failed"), Some(commit), None) {
+                    let run_url = entry
+                        .get("build_failed_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     push_event(
-                        "kargo.stage_failed",
+                        "kargo.build_failed",
                         subject.clone(),
-                        format!("commit:{}:failed:{}", commit, failed.join(",")),
+                        format!("commit:{}:build:{}", commit, wf),
                         "coordinator",
                         format!(
-                            "[router: kargo.stage_failed] {} failed production Kargo stage(s) [{}] at commit {}. Production re-verify and promotion are human-gated.",
+                            "[router: kargo.build_failed] {} post-merge build `{}` failed at commit {}{}. No Kargo freight was produced.",
                             subject,
-                            failed.join(", "),
-                            commit
-                        ),
-                    );
-                } else {
-                    push_event(
-                        "kargo.dev_stg_reverify",
-                        subject.clone(),
-                        format!("commit:{}:failed:{}", commit, failed.join(",")),
-                        "shipper",
-                        format!(
-                            "[router: kargo.dev_stg_reverify] {} failed non-prd Kargo stage(s) [{}] at commit {}. Check that GKE pods are healthy and RepoSync has been idle; if so, re-run `kargo verify stage` (do NOT promote any stage; dev/stg auto-promote and prd is human-gated) and send evidence to coordinator.",
-                            subject,
-                            failed.join(", "),
-                            commit
+                            wf,
+                            commit,
+                            if run_url.is_empty() { String::new() } else { format!(" ({})", run_url) }
                         ),
                     );
                 }
@@ -684,27 +823,126 @@ pub fn evaluate_feeds(
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            let promoting: BTreeSet<&str> = entry
+                .get("promoting")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let verifying: BTreeSet<&str> = entry
+                .get("verifying")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
             let manual: BTreeSet<&str> = entry
                 .get("manual")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            let failed: Vec<&str> = entry
+                .get("failed")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
 
-            if let Some(&next_stage) = stages.iter().find(|&&s| !reached.contains(s)) {
-                if manual.contains(next_stage) && next_stage.contains("prd") {
-                    // Production promotion is ALWAYS reserved for the human/coordinator, NEVER shipper
-                    push_event(
-                        "kargo.prd_ready",
-                        subject.clone(),
-                        format!("commit:{}:stage:{}", commit, next_stage),
-                        "coordinator",
-                        format!(
-                            "[router: kargo.prd_ready] {} has reached pre-production stages and is awaiting human approval to promote manual stage `{}`.",
-                            subject, next_stage
-                        ),
-                    );
+            let already_in_final = stages.last().map(|s| reached.contains(s)).unwrap_or(false);
+
+            for st in &failed {
+                // Skip already-shipped PRs if an earlier stage is failing on a newer freight
+                if already_in_final && !st.contains("prd") {
+                    continue;
+                }
+                if is_acked(&subject, None, Some(commit), Some(st)) {
+                    continue;
+                }
+                let grp = failed_groups
+                    .entry((repo.to_string(), (*st).to_string()))
+                    .or_insert_with(|| (Vec::new(), commit.to_string()));
+                if num > 0 && !grp.0.contains(&num) {
+                    grp.0.push(num);
+                }
+                // Track highest PR number's commit as the freight signature
+                if grp.0.iter().copied().max() == Some(num) {
+                    grp.1 = commit.to_string();
                 }
             }
+
+            if !already_in_final {
+                if let Some(&next_stage) = stages.iter().find(|&&s| !reached.contains(s)) {
+                    let already_in_flight = promoting.contains(next_stage) || verifying.contains(next_stage);
+                    if manual.contains(next_stage)
+                        && next_stage.contains("prd")
+                        && !already_in_flight
+                        && !is_acked(&subject, Some("kargo.prd_ready"), Some(commit), Some(next_stage))
+                        && !is_acked(&subject, None, None, Some(next_stage))
+                    {
+                        let grp = prd_ready_groups
+                            .entry((repo.to_string(), next_stage.to_string()))
+                            .or_insert_with(|| (Vec::new(), commit.to_string()));
+                        if num > 0 && !grp.0.contains(&num) {
+                            grp.0.push(num);
+                        }
+                        if grp.0.iter().copied().max() == Some(num) {
+                            grp.1 = commit.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit ONE collapsed alert per `(repo, failed_stage)`
+        for ((repo, stage), (mut pr_nums, latest_commit)) in failed_groups {
+            pr_nums.sort_unstable();
+            let stage_subj = format!("{}:{}", repo, stage);
+            let pr_list = pr_nums.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
+            if is_acked(&stage_subj, None, Some(&latest_commit), Some(&stage)) {
+                continue;
+            }
+            if stage.contains("prd") {
+                push_event(
+                    "kargo.stage_failed",
+                    stage_subj,
+                    format!("freight:{}:stage:{}:failed", latest_commit, stage),
+                    "coordinator",
+                    format!(
+                        "[router: kargo.stage_failed] {} failed production Kargo stage `{}` (PRs: {}, latest commit {}). Production re-verify and promotion are human-gated.",
+                        repo, stage, pr_list, latest_commit
+                    ),
+                );
+            } else {
+                push_event(
+                    "kargo.dev_stg_reverify",
+                    stage_subj,
+                    format!("freight:{}:stage:{}:failed", latest_commit, stage),
+                    "shipper",
+                    format!(
+                        "[router: kargo.dev_stg_reverify] {} failed non-prd Kargo stage `{}` (PRs: {}, latest commit {}). Check that GKE pods are healthy and RepoSync has been idle; if so, re-run `kargo verify stage` (do NOT promote any stage; dev/stg auto-promote and prd is human-gated) and send evidence to coordinator.",
+                        repo, stage, pr_list, latest_commit
+                    ),
+                );
+            }
+        }
+
+        // Emit ONE collapsed alert per `(repo, manual_prd_stage)`
+        for ((repo, stage), (mut pr_nums, latest_commit)) in prd_ready_groups {
+            pr_nums.sort_unstable();
+            let stage_subj = format!("{}:{}", repo, stage);
+            let pr_list = pr_nums.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
+            if is_acked(&stage_subj, Some("kargo.prd_ready"), Some(&latest_commit), Some(&stage))
+                || is_acked(&stage_subj, None, None, Some(&stage))
+            {
+                continue;
+            }
+            // Production promotion is ALWAYS reserved for the human/coordinator, NEVER shipper
+            push_event(
+                "kargo.prd_ready",
+                stage_subj,
+                format!("freight:{}:stage:{}", latest_commit, stage),
+                "coordinator",
+                format!(
+                    "[router: kargo.prd_ready] {} ({}) has reached pre-production stages and is awaiting human approval to promote manual stage `{}` (or `decknix router ack {} --stage {} --reason ...` if not applicable).",
+                    repo, pr_list, stage, format!("{}#{}", repo, pr_nums.last().copied().unwrap_or(0)), stage
+                ),
+            );
         }
     }
 
@@ -812,6 +1050,9 @@ pub fn build_pipeline_feed(
     if let Some(repos) = wip_json.get("repos").and_then(Value::as_array) {
         for repo_obj in repos {
             let repo_name = repo_obj.get("repo").and_then(Value::as_str).unwrap_or("");
+            if !config.repo_in_scope(repo_name) {
+                continue;
+            }
             let Some(prs) = repo_obj.get("prs").and_then(Value::as_array) else {
                 continue;
             };
@@ -837,7 +1078,17 @@ pub fn build_pipeline_feed(
                 let mergeable = pr.get("mergeable").and_then(Value::as_str).unwrap_or("");
                 let merge_state = pr.get("merge_state").and_then(Value::as_str).unwrap_or("");
                 let unres = pr.get("unresolved_total").and_then(Value::as_u64).unwrap_or(0);
+                let human_unres = pr.get("human_unresolved").and_then(Value::as_u64).unwrap_or(0);
+                let bot_unres_raw = pr.get("bot_unresolved").and_then(Value::as_u64).unwrap_or(0);
                 let human_said = pr.get("human_said_something").and_then(Value::as_bool).unwrap_or(false);
+                let i_replied_last = pr.get("i_replied_last").and_then(Value::as_bool).unwrap_or(false);
+                let needs_reply = pr.get("needs_reply").and_then(Value::as_bool).unwrap_or(false);
+                let head_sha = pr.get("head_sha").and_then(Value::as_str).unwrap_or("");
+                let has_actionable_comments = if i_replied_last && !needs_reply && human_unres == 0 && bot_unres_raw == 0 {
+                    false
+                } else {
+                    unres > 0 || human_said || needs_reply
+                };
 
                 let kentry = kargo_by_pr.get(&pr_ref.to_ascii_lowercase()).copied();
                 let kentry_stale = kentry
@@ -875,11 +1126,25 @@ pub fn build_pipeline_feed(
                                 .and_then(Value::as_array)
                                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                                 .unwrap_or_default();
+                            let promoting: BTreeSet<&str> = ke
+                                .get("promoting")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            let verifying: BTreeSet<&str> = ke
+                                .get("verifying")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
                             let manual: BTreeSet<&str> = ke
                                 .get("manual")
                                 .and_then(Value::as_array)
                                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                                 .unwrap_or_default();
+                            let remaining_unacked = stages
+                                .iter()
+                                .copied()
+                                .find(|&s| !reached.contains(s) && !state.is_acked(&pr_ref, None, None, Some(s), now));
                             if no_deploy.is_some() {
                                 ("done", "shipper", "pr.merged", "no deploy needed", None, None)
                             } else if let Some(wf) = build_failed {
@@ -891,7 +1156,7 @@ pub fn build_pipeline_feed(
                                     Some(format!("post-merge `{}` failed (no freight)", wf)),
                                     None,
                                 )
-                            } else if !failed.is_empty() {
+                            } else if !failed.is_empty() && !stages.last().map(|s| reached.contains(s)).unwrap_or(false) {
                                 (
                                     "blocked",
                                     "verifier",
@@ -900,12 +1165,23 @@ pub fn build_pipeline_feed(
                                     Some(format!("Kargo failed: {}", failed.join(", "))),
                                     Some("kargo failed, needs verifier".to_string()),
                                 )
-                            } else if stages.last().map(|s| reached.contains(s)).unwrap_or(false) {
-                                // Already verified in the final (production) stage; ignore
-                                // earlier stages temporarily verifying a newer freight.
+                            } else if stages.last().map(|s| reached.contains(s)).unwrap_or(false)
+                                || remaining_unacked.is_none()
+                            {
+                                // Already verified in the final (production) stage, or every
+                                // remaining stage was explicitly acked not-applicable.
                                 ("done", "shipper", "kargo.verified", "close Jira card", None, None)
-                            } else if let Some(&next_st) = stages.iter().find(|&&s| !reached.contains(s)) {
-                                if manual.contains(next_st) && next_st.contains("prd") {
+                            } else if let Some(next_st) = remaining_unacked {
+                                if promoting.contains(next_st) || verifying.contains(next_st) {
+                                    (
+                                        "shipping",
+                                        "shipper",
+                                        "kargo.pr_open",
+                                        "promoted; awaiting GitOps PR / verification",
+                                        None,
+                                        None,
+                                    )
+                                } else if manual.contains(next_st) && next_st.contains("prd") {
                                     (
                                         "waiting-human",
                                         "coordinator",
@@ -981,6 +1257,7 @@ pub fn build_pipeline_feed(
                             && matches!(merge_state, "CLEAN" | "HAS_HOOKS")
                             && unres == 0
                             && !human_said
+                            && !state.is_acked(&pr_ref, Some("pr.merge_ready"), Some(head_sha), None, now)
                         {
                             (
                                 "queued",
@@ -990,7 +1267,9 @@ pub fn build_pipeline_feed(
                                 None,
                                 None,
                             )
-                        } else if unres > 0 || human_said {
+                        } else if has_actionable_comments
+                            && !state.is_acked(&pr_ref, Some("pr.approved_with_comments"), Some(head_sha), None, now)
+                        {
                             (
                                 "queued",
                                 "shepherd",
@@ -1449,6 +1728,71 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
                 }));
                 std::thread::sleep(Duration::from_secs(interval));
             }
+        }
+        RouterAction::Ack(args) => {
+            let now = now_epoch();
+            let mut state = RouterState::load(&router_state_dir);
+            let expires_at = parse_snooze_duration(&args.until).map(|secs| now + secs);
+            state.acks.retain(|a| {
+                a.is_active(now)
+                    && !(a.subject.eq_ignore_ascii_case(&args.subject)
+                        && a.rule == args.rule
+                        && a.sha == args.sha
+                        && a.stage == args.stage)
+            });
+            let ack = RouterAck {
+                subject: args.subject.clone(),
+                rule: args.rule.clone(),
+                sha: args.sha.clone(),
+                stage: args.stage.clone(),
+                reason: args.reason.clone(),
+                expires_at,
+                created_at: now,
+            };
+            state.acks.push(ack);
+            state.save(&router_state_dir)?;
+            println!(
+                "Acknowledged {} (rule={}, stage={}, until={}): {}",
+                args.subject,
+                args.rule.as_deref().unwrap_or("any"),
+                args.stage.as_deref().unwrap_or("any"),
+                args.until,
+                args.reason
+            );
+            Ok(0)
+        }
+        RouterAction::Acks(args) => {
+            let now = now_epoch();
+            let mut state = RouterState::load(&router_state_dir);
+            if let Some(ref target) = args.clear {
+                let before = state.acks.len();
+                if target.eq_ignore_ascii_case("all") {
+                    state.acks.clear();
+                } else {
+                    state.acks.retain(|a| !a.subject.eq_ignore_ascii_case(target));
+                }
+                state.save(&router_state_dir)?;
+                println!("Cleared {} acknowledgement(s).", before - state.acks.len());
+                return Ok(0);
+            }
+            let active: Vec<&RouterAck> = state.acks.iter().filter(|a| a.is_active(now)).collect();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&active)?);
+            } else if active.is_empty() {
+                println!("No active router acknowledgements.");
+            } else {
+                for a in active {
+                    println!(
+                        "  {}  rule={}  stage={}  sha={}  reason={}",
+                        a.subject,
+                        a.rule.as_deref().unwrap_or("*"),
+                        a.stage.as_deref().unwrap_or("*"),
+                        a.sha.as_deref().unwrap_or("*"),
+                        a.reason
+                    );
+                }
+            }
+            Ok(0)
         }
     }
 }
@@ -1987,5 +2331,85 @@ mod tests {
         let it = feed.items.iter().find(|i| i.number == Some(22617)).unwrap();
         assert_eq!(it.stage, "done");
         assert_eq!(*feed.counts.get("shipping").unwrap_or(&99), 0);
+    }
+
+    #[test]
+    fn router_fixes_fire_once_collapse_kargo_respect_promoting_acks_and_org_scope() {
+        let mut cfg = RouterConfig::default();
+        cfg.mode = RouterMode::Active;
+        cfg.allowed_orgs = vec!["acme".to_string()];
+        let mut state = RouterState::default();
+        let now = 1_800_000_000;
+
+        // 1. Out-of-scope repo (external/nix-docker#37) is dropped; replied-last PR (#22659) stops firing;
+        //    and identical token does NOT re-fire after cooldown (even +10_000s later).
+        let wip = json!({
+            "viewer": "alice",
+            "repos": [
+                {
+                    "repo": "external/nix-docker",
+                    "prs": [{
+                        "number": 37, "state": "OPEN", "draft": false, "author": "alice",
+                        "head_sha": "ext1", "ci": {"status": "pass", "checks": []},
+                        "review_decision": "APPROVED", "mergeable": "MERGEABLE", "merge_state": "CLEAN"
+                    }]
+                },
+                {
+                    "repo": "acme/monolith",
+                    "prs": [
+                        {
+                            "number": 22659, "state": "OPEN", "draft": false, "author": "alice",
+                            "head_sha": "sha22659", "ci": {"status": "pass", "checks": []},
+                            "review_decision": "APPROVED", "unresolved_total": 1,
+                            "human_unresolved": 0, "bot_unresolved": 0,
+                            "i_replied_last": true, "needs_reply": false
+                        },
+                        {
+                            "number": 22604, "state": "OPEN", "draft": false, "author": "alice",
+                            "head_sha": "sha22604", "ci": {"status": "pass", "checks": []},
+                            "review_decision": "APPROVED", "unresolved_total": 2,
+                            "human_unresolved": 1, "i_replied_last": false, "needs_reply": true
+                        }
+                    ]
+                }
+            ]
+        });
+
+        // 2. Kargo: 3 PRs share ONE `us-dev` failure -> collapses to 1 event!
+        //    `do-not-call#194` has `promoting: ["au-prd"]` -> NOT `kargo.prd_ready`!
+        //    `dlq#89` has `au-prd` acked not-applicable -> suppressed!
+        state.acks.push(RouterAck {
+            subject: "acme/dlq#89".to_string(),
+            rule: None,
+            sha: None,
+            stage: Some("au-prd".to_string()),
+            reason: "rendered chart identical".to_string(),
+            expires_at: None,
+            created_at: now - 10,
+        });
+        let kargo = json!({
+            "prs": [
+                {"repo": "acme/monolith", "number": 22617, "merge_commit": "c1", "stages": ["us-dev","us-stg","us-prd"], "reached": [], "failed": ["us-dev"]},
+                {"repo": "acme/monolith", "number": 22632, "merge_commit": "c2", "stages": ["us-dev","us-stg","us-prd"], "reached": [], "failed": ["us-dev"]},
+                {"repo": "acme/do-not-call", "number": 194, "merge_commit": "c3", "stages": ["au-dev","au-stg","au-prd"], "reached": ["au-dev","au-stg"], "promoting": ["au-prd"], "manual": ["au-prd"]},
+                {"repo": "acme/dlq", "number": 89, "merge_commit": "c4", "stages": ["au-dev","au-stg","au-prd"], "reached": ["au-dev","au-stg"], "manual": ["au-prd"]}
+            ]
+        });
+
+        let ev1 = evaluate_feeds(&cfg, &mut state, &wip, &kargo, &[], now);
+        // Expect exactly 2 events: 1 pr.approved_with_comments (#22604) + 1 collapsed kargo.dev_stg_reverify (acme/monolith:us-dev)
+        assert_eq!(ev1.len(), 2, "got: {:?}", ev1);
+        assert!(ev1.iter().any(|e| e.rule_id == "pr.approved_with_comments" && e.subject == "acme/monolith#22604"));
+        let k_ev = ev1.iter().find(|e| e.rule_id == "kargo.dev_stg_reverify").unwrap();
+        assert_eq!(k_ev.subject, "acme/monolith:us-dev");
+        assert!(k_ev.message.contains("#22617") && k_ev.message.contains("#22632"));
+
+        // Re-running 10 hours later with unchanged state produces ZERO repeat alerts!
+        let ev2 = evaluate_feeds(&cfg, &mut state, &wip, &kargo, &[], now + 36_000);
+        assert!(ev2.is_empty(), "unchanged state must not repeat: {:?}", ev2);
+
+        // External repo is absent from pipeline.json
+        let feed = build_pipeline_feed(&cfg, &mut state, &wip, &kargo, &[], now);
+        assert!(!feed.items.iter().any(|i| i.repo.contains("nix-docker")));
     }
 }

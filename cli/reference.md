@@ -1483,6 +1483,8 @@ Commands:
   summary  Show daily summary of routed/shadowed events by rule and target role
   status   Show router configuration, mode, kill switches, and persisted state count
   daemon   Run the event router continuously at a fixed poll interval
+  ack      Acknowledge or snooze a PR/stage alert so it stops re-firing until state changes or expiry
+  acks     List or prune active acknowledgements
 
 Options:
   -h, --help
@@ -1552,6 +1554,59 @@ Usage: decknix router daemon [OPTIONS]
 Options:
       --interval <INTERVAL>
           Poll interval in seconds (default from router.json, or 60s)
+
+  -h, --help
+          Print help
+```
+
+## `decknix router ack`
+
+```text
+Acknowledge or snooze a PR/stage alert so it stops re-firing until state changes or expiry
+
+Usage: decknix router ack [OPTIONS] <SUBJECT>
+
+Arguments:
+  <SUBJECT>
+          Subject (`owner/repo#N` or `owner/repo:stage`)
+
+Options:
+      --rule <RULE>
+          Optional rule ID to scope the acknowledgement (e.g. `pr.approved_with_comments`, `kargo.prd_ready`)
+
+      --sha <SHA>
+          Optional head SHA / commit to scope the acknowledgement
+
+      --stage <STAGE>
+          Optional Kargo stage name (e.g. `au-prd`, `uk-prd`) to mark not-applicable / snoozed
+
+      --reason <REASON>
+          Short reason for the acknowledgement (e.g. "rendered chart identical", "non-blocking nit replied")
+
+          [default: acknowledged]
+
+      --until <UNTIL>
+          Snooze duration (`24h`, `7d`, `forever`; default: `forever` until SHA/state changes)
+
+          [default: forever]
+
+  -h, --help
+          Print help
+```
+
+## `decknix router acks`
+
+```text
+List or prune active acknowledgements
+
+Usage: decknix router acks [OPTIONS]
+
+Options:
+      --clear <CLEAR>
+          Remove an acknowledgement matching this subject (or `all` to clear all)
+
+      --json
+          Output JSON format
 
   -h, --help
           Print help
