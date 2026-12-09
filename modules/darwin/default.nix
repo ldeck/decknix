@@ -20,6 +20,7 @@ in
     ./iap-proxy.nix
     ./router.nix
     ./local-llm.nix
+    ./flake-updater.nix
   ];
 
   # The decknix custom packages (decknix-cli/hub, nix-open) are provided by

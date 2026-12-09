@@ -22,6 +22,7 @@ mod onboarding;
 mod brew;
 mod router;
 mod llm;
+mod inputs;
 mod secrets;
 
 // 1. Static Core Commands
@@ -128,6 +129,11 @@ enum Commands {
     Llm {
         #[command(subcommand)]
         action: llm::LlmAction,
+    },
+    /// Inspect flake input drift vs upstream and run policy-driven lockfile updates (`live`, `scheduled`, `notify`, `pinned`)
+    Inputs {
+        #[command(subcommand)]
+        action: inputs::InputsAction,
     },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
@@ -2698,6 +2704,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Llm { action }) => {
             let code = llm::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Inputs { action }) => {
+            let code = inputs::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }

@@ -28,6 +28,7 @@ Commands:
   brew                Read-only Homebrew audit helper (classifies leaves and casks as duplicate, migratable, or keep)
   router              Model-free event router for role-specialised agent lanes (shipper, shepherd, builder, verifier, coordinator)
   llm                 Continuous local LLM distillation, corpus harvesting, and shadow confidence tracking
+  inputs              Inspect flake input drift vs upstream and run policy-driven lockfile updates (`live`, `scheduled`, `notify`, `pinned`)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1789,6 +1790,82 @@ Options:
 
       --adapter <ADAPTER>
           Active local adapter version (e.g. decknix-llm-v20261204)
+
+      --json
+          Output JSON summary
+
+  -h, --help
+          Print help
+```
+
+## `decknix inputs`
+
+```text
+Inspect flake input drift vs upstream and run policy-driven lockfile updates (`live`, `scheduled`, `notify`, `pinned`)
+
+Usage: decknix inputs <COMMAND>
+
+Commands:
+  status  Check pinned dates/revs vs upstream latest across all configured flake locks
+  update  Safely update flake input(s) matching a name or policy, with rollback on eval failure
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix inputs status`
+
+```text
+Check pinned dates/revs vs upstream latest across all configured flake locks
+
+Usage: decknix inputs status [OPTIONS]
+
+Options:
+      --flake <FLAKE>
+          Only check a single named flake (e.g. `decknix`, `deckmacs`, `system`)
+
+      --offline
+          Read local flake.lock files only without querying upstream GitHub/git
+
+      --quiet
+          Suppress table output (still writes ~/.config/decknix/hub/flake-inputs.json)
+
+      --json
+          Output JSON format
+
+  -h, --help
+          Print help
+```
+
+## `decknix inputs update`
+
+```text
+Safely update flake input(s) matching a name or policy, with rollback on eval failure
+
+Usage: decknix inputs update [OPTIONS] [INPUT]
+
+Arguments:
+  [INPUT]
+          Specific input name to update (omit when using --policy)
+
+Options:
+      --flake <FLAKE>
+          Restrict update to a single named flake
+
+      --policy <POLICY>
+          Update all inputs assigned this policy (`live`, `scheduled`, `notify`, `all`)
+
+          [possible values: live, scheduled, notify, all]
+
+      --apply-live
+          Run each updated `live`-policy input's in-place sync hook immediately
+
+      --warm
+          Run `decknix switch --warm` after any lockfile changes
+
+      --dry-run
+          Show which inputs would be updated without modifying any flake.lock
 
       --json
           Output JSON summary
