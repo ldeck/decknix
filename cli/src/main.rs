@@ -1033,6 +1033,18 @@ fn save_switch_warm_cache(fingerprint: &str, out_path: &Path) {
     }
 }
 
+/// Format a flake `--override-input` URL for a local checkout.
+/// Uses `git+file://` for git repositories so Nix respects `.gitignore`
+/// (never copying gigabytes of Rust `target/` or `.git/` into `/nix/store`)
+/// and matches the clean source tree built by the pre-commit build-guard.
+fn override_input_url(path: &Path) -> String {
+    if path.join(".git").exists() {
+        format!("git+file://{}", path.display())
+    } else {
+        format!("path:{}", path.display())
+    }
+}
+
 /// Realize the system derivation ONCE (unprivileged) and return its `/nix/store`
 /// output path. Eliminates the old double evaluation (`nix eval` + `darwin-rebuild`).
 fn build_system_path(config_dir: &Path, overrides: &[(String, PathBuf)]) -> anyhow::Result<PathBuf> {
@@ -1050,7 +1062,7 @@ fn build_system_path(config_dir: &Path, overrides: &[(String, PathBuf)]) -> anyh
     for (input_name, path) in overrides {
         cmd.arg("--override-input")
             .arg(input_name)
-            .arg(format!("path:{}", path.display()));
+            .arg(override_input_url(path));
     }
     let output = cmd.output()?;
     if !output.status.success() {
