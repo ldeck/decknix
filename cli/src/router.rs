@@ -900,6 +900,10 @@ pub fn build_pipeline_feed(
                                     Some(format!("Kargo failed: {}", failed.join(", "))),
                                     Some("kargo failed, needs verifier".to_string()),
                                 )
+                            } else if stages.last().map(|s| reached.contains(s)).unwrap_or(false) {
+                                // Already verified in the final (production) stage; ignore
+                                // earlier stages temporarily verifying a newer freight.
+                                ("done", "shipper", "kargo.verified", "close Jira card", None, None)
                             } else if let Some(&next_st) = stages.iter().find(|&&s| !reached.contains(s)) {
                                 if manual.contains(next_st) && next_st.contains("prd") {
                                     (
@@ -1946,5 +1950,42 @@ mod tests {
         let it2 = feed.items.iter().find(|i| i.number == Some(22579)).unwrap();
         assert_eq!(it2.stage, "shipping");
         assert!(it2.stuck_reason.as_deref().unwrap_or("").contains("no freight built after 2h"));
+    }
+
+    #[test]
+    fn pr_already_in_final_stage_stays_done_while_dev_verifies_newer_freight() {
+        let cfg = RouterConfig::default();
+        let mut state = RouterState::default();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T01:00:00Z")
+            .unwrap()
+            .timestamp();
+        let wip = json!({
+            "viewer": "alice",
+            "repos": [{
+                "repo": "acme/monolith",
+                "prs": [{
+                    "number": 22617,
+                    "state": "MERGED",
+                    "draft": false,
+                    "author": "alice",
+                    "title": "US-1: Already in prod",
+                    "updated": "2026-12-08T20:00:00Z"
+                }]
+            }]
+        });
+        let kargo = json!({
+            "prs": [{
+                "repo": "acme/monolith",
+                "number": 22617,
+                "merge_commit": "abc",
+                "stages": ["us-dev", "us-stg", "us-prd"],
+                "reached": ["us-stg", "us-prd"],
+                "verifying": ["us-dev"]
+            }]
+        });
+        let feed = build_pipeline_feed(&cfg, &mut state, &wip, &kargo, &[], now);
+        let it = feed.items.iter().find(|i| i.number == Some(22617)).unwrap();
+        assert_eq!(it.stage, "done");
+        assert_eq!(*feed.counts.get("shipping").unwrap_or(&99), 0);
     }
 }

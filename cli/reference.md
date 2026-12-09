@@ -75,6 +75,9 @@ Options:
       --restart-emacs
           Also restart the Emacs daemon and bring every window and agent session back: saves the layout first, switches, restarts the daemon (only if the switch succeeded and Emacs is behind the profile), opens a frame, restores without prompting and prints what came back
 
+      --warm
+          Pre-build the system derivation unprivileged and cache its store path (~/.local/state/decknix/switch-warm.json) so the next `decknix switch` prompts for sudo immediately and activates without re-evaluating Nix
+
   -h, --help
           Print help
 ```

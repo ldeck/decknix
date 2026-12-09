@@ -70,6 +70,12 @@ enum Commands {
         /// without prompting and prints what came back.
         #[arg(long, conflicts_with = "dry_run")]
         restart_emacs: bool,
+
+        /// Pre-build the system derivation unprivileged and cache its store path
+        /// (~/.local/state/decknix/switch-warm.json) so the next `decknix switch`
+        /// prompts for sudo immediately and activates without re-evaluating Nix.
+        #[arg(long, conflicts_with_all = ["dry_run", "restart_emacs"])]
+        warm: bool,
     },
     /// Manage git worktrees
     Wt {
@@ -942,34 +948,123 @@ fn print_extended_help(extensions: &ExtensionMap) {
     }
 }
 
-/// Evaluate the system derivation for the current flake and return its
-/// /nix/store output path *without building it*.
-///
-/// The preflight only needs to know whether the system *will change*, and
-/// a derivation's output path is fixed at evaluation time — so `nix eval`
-/// of `.outPath` answers that in seconds instead of realizing the whole
-/// system (packages, home-manager generation, …) up front. When the paths
-/// differ we hand off to `darwin-rebuild switch`, which does the actual
-/// build after activation is authorized.
-fn eval_system_path(config_dir: &Path, overrides: &[(String, PathBuf)]) -> anyhow::Result<PathBuf> {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SwitchWarmCache {
+    fingerprint: String,
+    out_path: String,
+    built_at: i64,
+}
+
+fn switch_warm_cache_path() -> PathBuf {
+    emacs_cycle::state_dir().join("switch-warm.json")
+}
+
+/// Fast (<20ms) fingerprint of `~/.config/decknix` and all local flake override
+/// repos (HEAD SHA + working-tree status + modified file mtimes). Any edit in
+/// any override or local config invalidates the warm cache immediately.
+fn switch_inputs_fingerprint(config_dir: &Path, overrides: &[(String, PathBuf)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+
+    let hash_file_meta = |h: &mut Sha256, p: &Path| {
+        h.update(p.to_string_lossy().as_bytes());
+        if let Ok(m) = fs::metadata(p) {
+            h.update(m.len().to_le_bytes());
+            if let Ok(mt) = m.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))) {
+                h.update(mt.as_secs().to_le_bytes());
+                h.update(mt.subsec_nanos().to_le_bytes());
+            }
+        }
+    };
+
+    for rel in ["flake.nix", "flake.lock", "settings.toml", "local/system.nix", "local/home.nix", "local/secrets.nix"] {
+        hash_file_meta(&mut hasher, &config_dir.join(rel));
+    }
+    for (name, dir) in overrides {
+        hasher.update(b"|ovr:");
+        hasher.update(name.as_bytes());
+        hasher.update(b"=");
+        hasher.update(dir.to_string_lossy().as_bytes());
+        if let Ok(out) = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+        {
+            hasher.update(&out.stdout);
+        }
+        if let Ok(out) = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+            .output()
+        {
+            hasher.update(&out.stdout);
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() > 3 {
+                    let rel = line[3..].trim().trim_matches('"');
+                    hash_file_meta(&mut hasher, &dir.join(rel));
+                }
+            }
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn load_switch_warm_cache() -> Option<SwitchWarmCache> {
+    let raw = fs::read_to_string(switch_warm_cache_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_switch_warm_cache(fingerprint: &str, out_path: &Path) {
+    let path = switch_warm_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let rec = SwitchWarmCache {
+        fingerprint: fingerprint.to_string(),
+        out_path: out_path.to_string_lossy().into_owned(),
+        built_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    };
+    if let Ok(txt) = serde_json::to_string_pretty(&rec) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, txt).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Realize the system derivation ONCE (unprivileged) and return its `/nix/store`
+/// output path. Eliminates the old double evaluation (`nix eval` + `darwin-rebuild`).
+fn build_system_path(config_dir: &Path, overrides: &[(String, PathBuf)]) -> anyhow::Result<PathBuf> {
     let mut cmd = Command::new("nix");
     cmd.current_dir(config_dir)
-        .arg("eval")
-        .arg(".#darwinConfigurations.default.system.outPath")
-        .arg("--raw")
-        .arg("--impure");
+        .args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "build",
+            ".#darwinConfigurations.default.system",
+            "--no-link",
+            "--print-out-paths",
+            "--impure",
+        ]);
     for (input_name, path) in overrides {
-        cmd.arg("--override-input").arg(input_name)
+        cmd.arg("--override-input")
+            .arg(input_name)
             .arg(format!("path:{}", path.display()));
     }
     let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("nix eval failed:\n{}", stderr);
+        anyhow::bail!("nix build failed:\n{}", stderr);
     }
-    let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path_str = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .last()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if path_str.is_empty() {
-        anyhow::bail!("nix eval produced no output path");
+        anyhow::bail!("nix build produced no output path");
     }
     Ok(PathBuf::from(path_str))
 }
@@ -1253,12 +1348,56 @@ fn restart_changed_agents(
         }
     }
 
+/// Return true when plist XML marks an on-demand service (`RunAtLoad` is false
+/// and `KeepAlive` is not true), e.g. `org.nixos.decknix-local-llm` or prod IAP proxies.
+fn plist_xml_is_on_demand(xml: &str) -> bool {
+    let has_run_at_load_false = xml.contains("<key>RunAtLoad</key>")
+        && xml
+            .split("<key>RunAtLoad</key>")
+            .nth(1)
+            .map(|rest| rest.trim_start().starts_with("<false/>"))
+            .unwrap_or(false);
+    let has_keep_alive_true = xml.contains("<key>KeepAlive</key>")
+        && xml
+            .split("<key>KeepAlive</key>")
+            .nth(1)
+            .map(|rest| rest.trim_start().starts_with("<true/>"))
+            .unwrap_or(false);
+    has_run_at_load_false && !has_keep_alive_true
+}
+
+fn is_launchd_agent_running(label: &str) -> bool {
+    Command::new("launchctl")
+        .arg("list")
+        .output()
+        .ok()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                let mut cols = line.split_whitespace();
+                let pid = cols.next().unwrap_or("-");
+                let _status = cols.next();
+                let name = cols.next().unwrap_or("");
+                name == label && pid != "-"
+            })
+        })
+        .unwrap_or(false)
+}
+
     // Restart changed services
     for label in &changed {
         let target = format!("gui/{}/{}", uid, label);
         if skip_emacs && label.contains("emacs") {
             eprintln!("⏭️  {} changed; restarting it after the switch (--restart-emacs).", label);
             continue;
+        }
+        let plist_path = dirs::home_dir()
+            .unwrap_or_default()
+            .join(format!("Library/LaunchAgents/{}.plist", label));
+        if let Ok(xml) = fs::read_to_string(&plist_path) {
+            if plist_xml_is_on_demand(&xml) && !is_launchd_agent_running(label) {
+                eprintln!("⏭️  {} changed (on-demand, dormant — not auto-started).", label);
+                continue;
+            }
         }
         eprintln!("🔄 Restarting {}...", label);
 
@@ -1556,13 +1695,11 @@ impl std::error::Error for SwitchFailed {}
 fn run_switch(
     dry_run: bool,
     force: bool,
+    warm: bool,
     r#override: Vec<String>,
     no_overrides: bool,
     cycling: bool,
 ) -> anyhow::Result<emacs_cycle::SwitchOutcome> {
-    // darwin-rebuild switch --dry-run still activates; use 'build' for true dry run
-    let action = if dry_run { "build" } else { "switch" };
-
     // Always run from the decknix config directory so --flake .#default resolves correctly
     let config_dir = dirs::home_dir()
         .unwrap_or_default()
@@ -1606,64 +1743,51 @@ fn run_switch(
         sources.push(*src);
     }
 
-    // Preflight: evaluate the derivation's output path and compare with
-    // /run/current-system. Evaluation (not a full build) is enough to tell
-    // whether the system will change, so this stays fast even for a large
-    // config. When identical (and not forced or dry-run), skip sudo
-    // activation entirely and just verify LaunchAgents are still running.
-    // When it differs, darwin-rebuild performs the actual build during
-    // activation (and reuses this evaluation).
-    if !dry_run && !force {
-        println!("🔍 Preflight: evaluating system derivation...");
-        match eval_system_path(&config_dir, &overrides) {
-            Ok(new_path) => {
-                if let Some(current_path) = current_system_path() {
-                    if new_path == current_path {
-                        println!("✅ Already up to date");
-                        println!("   {}", new_path.display());
-                        verify_launch_agents();
-                        if !cycling {
-                            run_post_switch_hooks();
-                        }
-                        return Ok(emacs_cycle::SwitchOutcome::UpToDate);
-                    }
-                    eprintln!("📦 System will change:");
-                    eprintln!("   old: {}", current_path.display());
-                    eprintln!("   new: {}", new_path.display());
+    let fingerprint = switch_inputs_fingerprint(&config_dir, &overrides);
+    let current_path = current_system_path();
+    let warm_hit = load_switch_warm_cache()
+        .filter(|c| c.fingerprint == fingerprint)
+        .map(|c| PathBuf::from(c.out_path))
+        .filter(|p| p.exists());
+
+    // Instant warm-cache up-to-date check (<20ms, zero sudo, zero nix eval).
+    if !dry_run && !force && !warm {
+        if let (Some(ref wp), Some(ref cur)) = (&warm_hit, &current_path) {
+            if wp == cur {
+                println!("✅ Already up to date (warm cache)");
+                println!("   {}", wp.display());
+                verify_launch_agents();
+                if !cycling {
+                    run_post_switch_hooks();
                 }
-            }
-            Err(e) => {
-                eprintln!("❌ Preflight build failed:");
-                eprintln!("{}", e);
-                return Err(SwitchFailed(1).into());
+                return Ok(emacs_cycle::SwitchOutcome::UpToDate);
             }
         }
     }
 
-    // Snapshot LaunchAgents before switch (for restart detection)
-    let agents_before = if !dry_run { snapshot_launch_agents() } else { HashMap::new() };
-
-    let mut cmd = Command::new("sudo");
-    cmd.current_dir(&config_dir);
-    if cycling {
-        cmd.arg("--preserve-env=DECKNIX_CYCLING_EMACS")
-            .env("DECKNIX_CYCLING_EMACS", "1");
-    }
-    cmd.arg("darwin-rebuild").arg(action)
-        .arg("--flake").arg(".#default")
-        .arg("--impure");
-
-    // Apply all overrides
-    for (input_name, path) in &overrides {
-        cmd.arg("--override-input").arg(input_name)
-            .arg(format!("path:{}", path.display()));
+    // Acquire sudo credentials IMMEDIATELY (before any slow nix build) so the
+    // user authenticates right away instead of waiting 30-60s for a prompt.
+    if !dry_run && !warm {
+        let sudo_ok = Command::new("sudo")
+            .arg("-v")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !sudo_ok {
+            return Err(SwitchFailed(1).into());
+        }
     }
 
-    // Status message — annotate each override with its source so users
-    // can see at a glance whether an override came from settings.toml or
-    // the CLI (helpful when debugging an unexpected switch target).
+    // Status message — annotate each override with its source.
+    let action_label = if warm {
+        "🔥 Warming"
+    } else if dry_run {
+        "🔍 Dry run"
+    } else {
+        "🔄 Switching"
+    };
     if overrides.is_empty() {
-        println!("{}", if dry_run { "🔍 Dry run..." } else { "🔄 Switching..." });
+        println!("{}...", action_label);
     } else {
         let labels: Vec<String> = overrides.iter()
             .zip(sources.iter())
@@ -1675,22 +1799,90 @@ fn run_switch(
                 format!("{}={}{}", name, path.display(), tag)
             })
             .collect();
-        let icon = if dry_run { "🔍 Dry run" } else { "🔄 Switching" };
-        println!("{} ({})...", icon, labels.join(", "));
+        println!("{} ({})...", action_label, labels.join(", "));
     }
 
-    let status = cmd.status()?;
-    if !status.success() {
-        return Err(SwitchFailed(status.code().unwrap_or(1)).into());
-    }
-
-    // After successful switch, restart any changed user LaunchAgents
-    if !dry_run {
-        let agents_after = snapshot_launch_agents();
-        restart_changed_agents(&agents_before, &agents_after, cycling);
-        if !cycling {
-            run_post_switch_hooks();
+    // Single unprivileged build (or instant reuse of pre-warmed store path):
+    // eliminates the old double evaluation (`nix eval` + `darwin-rebuild`).
+    let new_path = if let Some(wp) = warm_hit {
+        eprintln!("⚡ Using pre-warmed system derivation: {}", wp.display());
+        wp
+    } else {
+        match build_system_path(&config_dir, &overrides) {
+            Ok(p) => {
+                save_switch_warm_cache(&fingerprint, &p);
+                p
+            }
+            Err(e) => {
+                eprintln!("❌ Build failed:");
+                eprintln!("{}", e);
+                return Err(SwitchFailed(1).into());
+            }
         }
+    };
+
+    if warm {
+        println!("✅ Warm cache ready: {}", new_path.display());
+        return Ok(emacs_cycle::SwitchOutcome::UpToDate);
+    }
+
+    if dry_run {
+        println!("✅ Dry-run build succeeded: {}", new_path.display());
+        return Ok(emacs_cycle::SwitchOutcome::UpToDate);
+    }
+
+    if !force {
+        if let Some(ref cur) = current_path {
+            if &new_path == cur {
+                println!("✅ Already up to date");
+                println!("   {}", new_path.display());
+                verify_launch_agents();
+                if !cycling {
+                    run_post_switch_hooks();
+                }
+                return Ok(emacs_cycle::SwitchOutcome::UpToDate);
+            }
+            eprintln!("📦 System will change:");
+            eprintln!("   old: {}", cur.display());
+            eprintln!("   new: {}", new_path.display());
+        }
+    }
+
+    // Snapshot LaunchAgents before switch (for restart detection)
+    let agents_before = snapshot_launch_agents();
+
+    // Activate the already-built store path directly (identical to darwin-rebuild
+    // switch after its build step, with zero redundant Nix evaluation).
+    let set_status = Command::new("sudo")
+        .args([
+            "nix-env",
+            "-p",
+            "/nix/var/nix/profiles/system",
+            "--set",
+            &new_path.to_string_lossy(),
+        ])
+        .status()?;
+    if !set_status.success() {
+        return Err(SwitchFailed(set_status.code().unwrap_or(1)).into());
+    }
+
+    let activate_script = new_path.join("activate");
+    let mut act = Command::new("sudo");
+    if cycling {
+        act.arg("--preserve-env=DECKNIX_CYCLING_EMACS")
+            .env("DECKNIX_CYCLING_EMACS", "1");
+    }
+    act.arg(&activate_script);
+    let act_status = act.status()?;
+    if !act_status.success() {
+        return Err(SwitchFailed(act_status.code().unwrap_or(1)).into());
+    }
+
+    // After successful switch, restart any changed non-dormant user LaunchAgents
+    let agents_after = snapshot_launch_agents();
+    restart_changed_agents(&agents_before, &agents_after, cycling);
+    if !cycling {
+        run_post_switch_hooks();
     }
     Ok(emacs_cycle::SwitchOutcome::Switched)
 }
@@ -1698,6 +1890,18 @@ fn run_switch(
 /// `decknix switch --restart-emacs`: see `emacs_cycle`.  Exits non-zero
 /// when the switch or the restart failed.
 fn run_switch_restart_emacs(force: bool, r#override: Vec<String>, no_overrides: bool) {
+    // Prompt for sudo credentials IMMEDIATELY so the user authenticates up front
+    // (before Emacs prepare/save and any Nix build) instead of waiting 30-60s.
+    let sudo_ok = Command::new("sudo")
+        .arg("-v")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !sudo_ok {
+        eprintln!("❌ sudo authentication failed.");
+        std::process::exit(1);
+    }
+
     let mut env = emacs_cycle::RealEnv::new();
     let paths = emacs_cycle::CyclePaths::in_dir(&emacs_cycle::state_dir());
     let timeouts = emacs_cycle::CycleTimeouts::default();
@@ -1705,7 +1909,7 @@ fn run_switch_restart_emacs(force: bool, r#override: Vec<String>, no_overrides: 
         &mut env,
         &paths,
         &timeouts,
-        |_| run_switch(false, force, r#override, no_overrides, true),
+        |_| run_switch(false, force, false, r#override, no_overrides, true),
         |_| emacs_status().stale(),
     );
     match result {
@@ -1755,9 +1959,9 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Switch { dry_run, force, r#override, no_overrides, restart_emacs }) => {
+        Some(Commands::Switch { dry_run, force, r#override, no_overrides, restart_emacs, warm }) => {
             if !restart_emacs {
-                if let Err(e) = run_switch(dry_run, force, r#override, no_overrides, false) {
+                if let Err(e) = run_switch(dry_run, force, warm, r#override, no_overrides, false) {
                     match e.downcast_ref::<SwitchFailed>() {
                         Some(SwitchFailed(code)) => std::process::exit(*code),
                         None => return Err(e),

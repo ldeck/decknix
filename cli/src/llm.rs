@@ -847,7 +847,8 @@ pub fn build_train_args(
 ) -> Vec<String> {
     vec![
         "-m".to_string(),
-        "mlx_lm.lora".to_string(),
+        "mlx_lm".to_string(),
+        "lora".to_string(),
         "--model".to_string(),
         model.to_string(),
         "--train".to_string(),
@@ -865,7 +866,7 @@ pub fn build_train_args(
     ]
 }
 
-/// Build arguments for `mlx_lm.server`. Pure.
+/// Build arguments for `mlx_lm server`. Pure.
 pub fn build_serve_args(
     model: &str,
     host: &str,
@@ -874,7 +875,8 @@ pub fn build_serve_args(
 ) -> Vec<String> {
     let mut args = vec![
         "-m".to_string(),
-        "mlx_lm.server".to_string(),
+        "mlx_lm".to_string(),
+        "server".to_string(),
         "--model".to_string(),
         model.to_string(),
         "--host".to_string(),
@@ -1365,12 +1367,14 @@ mod tests {
         let ds = tmp.path().join("datasets");
         let ad = tmp.path().join("adapters/current");
         let t_args = build_train_args(DEFAULT_BASE_MODEL, &ds, &ad, 400, 2, 8);
-        assert!(t_args.contains(&"mlx_lm.lora".to_string()));
+        assert!(t_args.contains(&"mlx_lm".to_string()));
+        assert!(t_args.contains(&"lora".to_string()));
         assert!(t_args.contains(&"--grad-checkpoint".to_string()));
 
         // Without adapters.safetensors, serve omits --adapter-path
         let s_base = build_serve_args(DEFAULT_BASE_MODEL, "127.0.0.1", 11480, Some(&ad));
-        assert!(s_base.contains(&"mlx_lm.server".to_string()));
+        assert!(s_base.contains(&"mlx_lm".to_string()));
+        assert!(s_base.contains(&"server".to_string()));
         assert!(!s_base.contains(&"--adapter-path".to_string()));
 
         // With adapters.safetensors present, serve includes --adapter-path
