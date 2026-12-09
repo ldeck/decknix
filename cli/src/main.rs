@@ -1332,7 +1332,45 @@ fn kill_emacs_daemon() {
     }
 }
 
-/// After a successful switch, restart changed user LaunchAgents and remove obsolete ones.
+/// Return true when plist XML marks an on-demand service (`RunAtLoad` is false
+/// and `KeepAlive` is not true), e.g. `org.nixos.decknix-local-llm` or prod IAP proxies.
+fn plist_xml_is_on_demand(xml: &str) -> bool {
+    let has_run_at_load_false = xml.contains("<key>RunAtLoad</key>")
+        && xml
+            .split("<key>RunAtLoad</key>")
+            .nth(1)
+            .map(|rest| rest.trim_start().starts_with("<false/>"))
+            .unwrap_or(false);
+    let has_keep_alive_true = xml.contains("<key>KeepAlive</key>")
+        && xml
+            .split("<key>KeepAlive</key>")
+            .nth(1)
+            .map(|rest| rest.trim_start().starts_with("<true/>"))
+            .unwrap_or(false);
+    has_run_at_load_false && !has_keep_alive_true
+}
+
+fn running_launchd_agents() -> HashSet<String> {
+    Command::new("launchctl")
+        .arg("list")
+        .output()
+        .ok()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut cols = line.split_whitespace();
+                    let pid = cols.next()?;
+                    let _status = cols.next()?;
+                    let name = cols.next()?;
+                    (pid != "-").then(|| name.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// After a successful switch, restart changed user LaunchAgents in parallel and remove obsolete ones.
 fn restart_changed_agents(
     before: &HashMap<String, u64>,
     after: &HashMap<String, u64>,
@@ -1360,44 +1398,13 @@ fn restart_changed_agents(
         }
     }
 
-/// Return true when plist XML marks an on-demand service (`RunAtLoad` is false
-/// and `KeepAlive` is not true), e.g. `org.nixos.decknix-local-llm` or prod IAP proxies.
-fn plist_xml_is_on_demand(xml: &str) -> bool {
-    let has_run_at_load_false = xml.contains("<key>RunAtLoad</key>")
-        && xml
-            .split("<key>RunAtLoad</key>")
-            .nth(1)
-            .map(|rest| rest.trim_start().starts_with("<false/>"))
-            .unwrap_or(false);
-    let has_keep_alive_true = xml.contains("<key>KeepAlive</key>")
-        && xml
-            .split("<key>KeepAlive</key>")
-            .nth(1)
-            .map(|rest| rest.trim_start().starts_with("<true/>"))
-            .unwrap_or(false);
-    has_run_at_load_false && !has_keep_alive_true
-}
-
-fn is_launchd_agent_running(label: &str) -> bool {
-    Command::new("launchctl")
-        .arg("list")
-        .output()
-        .ok()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                let mut cols = line.split_whitespace();
-                let pid = cols.next().unwrap_or("-");
-                let _status = cols.next();
-                let name = cols.next().unwrap_or("");
-                name == label && pid != "-"
-            })
-        })
-        .unwrap_or(false)
-}
-
-    // Restart changed services
+    let running = if changed.is_empty() {
+        HashSet::new()
+    } else {
+        running_launchd_agents()
+    };
+    let mut to_restart: Vec<&str> = Vec::new();
     for label in &changed {
-        let target = format!("gui/{}/{}", uid, label);
         if skip_emacs && label.contains("emacs") {
             eprintln!("⏭️  {} changed; restarting it after the switch (--restart-emacs).", label);
             continue;
@@ -1406,42 +1413,53 @@ fn is_launchd_agent_running(label: &str) -> bool {
             .unwrap_or_default()
             .join(format!("Library/LaunchAgents/{}.plist", label));
         if let Ok(xml) = fs::read_to_string(&plist_path) {
-            if plist_xml_is_on_demand(&xml) && !is_launchd_agent_running(label) {
+            if plist_xml_is_on_demand(&xml) && !running.contains(*label) {
                 eprintln!("⏭️  {} changed (on-demand, dormant — not auto-started).", label);
                 continue;
             }
         }
-        eprintln!("🔄 Restarting {}...", label);
+        to_restart.push(label);
+    }
 
-        // For emacs-server: kill any orphaned daemon processes first.
-        // Old plists used --daemon (forking mode) which double-forks, leaving
-        // an orphaned emacs process that launchd can't track or kill.
-        // New plists use --fg-daemon but we still need to clean up the old one.
-        if label.contains("emacs") {
-            kill_emacs_daemon();
-        }
-
-        // kickstart -k: kill existing instance and restart
-        let status = Command::new("launchctl")
-            .args(["kickstart", "-k", &target])
-            .status();
-        match status {
-            Ok(s) if s.success() => eprintln!("   ✅ {}", label),
-            _ => {
-                // Fallback: try bootout + bootstrap
-                eprintln!("   ⚠️  kickstart failed, trying bootout + bootstrap...");
-                let plist = dirs::home_dir()
-                    .unwrap_or_default()
-                    .join(format!("Library/LaunchAgents/{}.plist", label));
-                let _ = Command::new("launchctl")
-                    .args(["bootout", &target])
-                    .status();
-                let _ = Command::new("launchctl")
-                    .args(["bootstrap", &format!("gui/{}", uid), &plist.to_string_lossy()])
-                    .status();
-                eprintln!("   ✅ {}", label);
+    // Restart all eligible changed services concurrently
+    if !to_restart.is_empty() {
+        eprintln!("🔄 Restarting {} LaunchAgent(s) in parallel...", to_restart.len());
+        std::thread::scope(|s| {
+            let handles: Vec<_> = to_restart
+                .iter()
+                .map(|&label| {
+                    s.spawn(move || {
+                        let target = format!("gui/{}/{}", uid, label);
+                        if label.contains("emacs") {
+                            kill_emacs_daemon();
+                        }
+                        let status = Command::new("launchctl")
+                            .args(["kickstart", "-k", &target])
+                            .status();
+                        match status {
+                            Ok(st) if st.success() => format!("   ✅ {}", label),
+                            _ => {
+                                let plist = dirs::home_dir()
+                                    .unwrap_or_default()
+                                    .join(format!("Library/LaunchAgents/{}.plist", label));
+                                let _ = Command::new("launchctl")
+                                    .args(["bootout", &target])
+                                    .status();
+                                let _ = Command::new("launchctl")
+                                    .args(["bootstrap", &format!("gui/{}", uid), &plist.to_string_lossy()])
+                                    .status();
+                                format!("   ✅ {} (re-bootstrapped)", label)
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Ok(msg) = h.join() {
+                    eprintln!("{msg}");
+                }
             }
-        }
+        });
     }
 
     // Remove obsolete services
