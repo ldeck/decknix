@@ -13,13 +13,17 @@ Options:
     --override <INPUT=PATH>      Override a flake input with a local path (repeatable)
     --no-overrides               Ignore [switch.overrides] in settings.toml
     --restart-emacs              Also restart the Emacs daemon and restore every window and session
+    --warm                       Pre-build unprivileged and cache store path in switch-warm.json
 ```
 
 ### Examples
 
 ```bash
-# Normal switch (skips sudo activation if nothing changed)
+# Normal switch (instant warm-cache check; immediate sudo prompt when changed)
 decknix switch
+
+# Pre-build in the background so the next switch skips Nix evaluation/build
+decknix switch --warm
 
 # Dry run (check for errors without activating)
 decknix switch --dry-run
@@ -36,20 +40,30 @@ decknix switch --override decknix=~/path/to/decknix --override my-org=~/Code/my-
 
 ### How It Works
 
-1. `cd ~/.config/decknix`
-2. **Preflight** (unless `--dry-run` or `--force`): evaluates the system
-   derivation via `nix build --no-link --print-out-paths` and compares the
-   resulting store path with `readlink /run/current-system`.
-   - **Match** → skips `sudo darwin-rebuild switch` entirely, verifies user
-     LaunchAgents (`org.nixos.*`) are running, kickstarts any that are down,
-     and exits.
-   - **Differ** → prints old/new store paths and proceeds with activation.
-3. Runs `sudo darwin-rebuild switch --flake .#default --impure` (reusing the
-   cached preflight build).
-4. For each active override (CLI or `settings.toml`), adds
-   `--override-input <INPUT> path:<PATH>`.
-5. With `--dry-run`, uses `build` instead of `switch` and skips the preflight.
-6. After a successful switch (including a no-op), checks the running Emacs
+1. `cd ~/.config/decknix` and compute a fast (<20ms) fingerprint of local
+   config files plus each override's `HEAD` and dirty file mtimes.
+2. **Warm cache check** (`~/.local/state/decknix/switch-warm.json`):
+   - If the fingerprint matches and the cached output path equals
+     `readlink /run/current-system` (and not `--force`), exits immediately as
+     up to date with zero `sudo` prompt and zero Nix evaluation.
+3. **Immediate `sudo -v`:** when activation may be needed, authenticates
+   immediately at the start of the command (before Emacs layout save or any
+   Nix build) so you are not kept waiting for a credential prompt.
+4. **Single unprivileged build (zero double-eval):**
+   - If `switch-warm.json` already holds a realized store path for the current
+     fingerprint, reuses it directly (~1s).
+   - Otherwise runs one unprivileged `nix build --no-link --print-out-paths`
+     using `git+file://` for git overrides (respecting `.gitignore` so
+     `target/` and `.git/` are never copied into `/nix/store`) and updates
+     `switch-warm.json`.
+5. **Direct activation:** sets `/nix/var/nix/profiles/system` and runs
+   `sudo <outPath>/activate` directly (passing `DECKNIX_CYCLING_EMACS=1` when
+   `--restart-emacs` is active so post-activation suppresses redundant restart
+   warnings).
+6. **Parallel LaunchAgent restarts:** restarts changed user LaunchAgents
+   concurrently while skipping dormant on-demand services (`RunAtLoad = false`,
+   `KeepAlive != true`).
+7. After a successful switch (including a no-op), checks the running Emacs
    daemon against the active profile. A changed Emacs binary **or Elisp**
    triggers a prominent restart recommendation. Automatic hot reload is
    disabled because unloading native-compiled code while timers are active

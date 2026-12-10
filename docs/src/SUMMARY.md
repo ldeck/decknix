@@ -45,6 +45,7 @@
     - [Productivity](./modules/ai/agent-shell/productivity.md)
     - [Integration](./modules/ai/agent-shell/integration.md)
     - [Context Awareness](./modules/ai/agent-shell/context.md)
+    - [Coordinator, Quiet Folding & Pipeline](./modules/ai/agent-shell/coordinator.md)
     - [Coordination Boards](./modules/ai/agent-shell/boards.md)
     - [Keybindings](./modules/ai/agent-shell/keybindings.md)
     - [Auto-Resume After Network Loss](./modules/ai/agent-shell/network-resume.md)
@@ -60,10 +61,13 @@
 
 - [decknix CLI](./cli/overview.md)
 - [Core Commands](./cli/core-commands.md)
-- [Command Reference](./cli/reference.md)
+- [Flake Inputs & Auto-Updating](./cli/flake-inputs.md)
+- [Event Router & Specialised Lanes](./cli/event-router.md)
+- [Local LLM Distillation](./cli/local-llm.md)
+- [Agent Dispatch](./cli/agent-dispatch.md)
+- [Session Messaging](./cli/session-messaging.md)
 - [Extensions](./cli/extensions.md)
-- [Agent dispatch](./cli/agent-dispatch.md)
-- [Session messaging](./cli/session-messaging.md)
+- [Command Reference](./cli/reference.md)
 
 # Guides
 
