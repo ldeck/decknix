@@ -525,6 +525,28 @@ recommended-model-by-task table and the per-purpose
 | `C-c j` | `C-c A j` | Jump to the next session that needs you: `netfail`, then `waiting`, then `asking`, oldest wait first. Repeat to walk the queue; `C-u` to choose. Selects the tab already showing the session. Global even when the sidebar is focused on a board, unless `decknix-attention-respect-focus` is set; `C-u C-u` inverts that for one jump |
 | — | `C-c A S` | MCP server list |
 
+## Coordinator & Quiet Folding (`C-c s`)
+
+| Key | Action |
+|-----|--------|
+| `C-c s M` | Toggle Coordinator mode on the current session (`👑` crown badge in sidebar) |
+| `C-c s E` | Configure engine pool (`v8`, `v8+vtx`, `v8+vtx+loc`, `all`), max cylinders, and warm lanes |
+| `C-c s J` | Jump to one of this coordinator's live worker lanes |
+| `C-c s T` | Tile the coordinator and its live worker lanes (press again to restore) |
+| `C-c s ^` | Jump from a lane buffer back up to its parent coordinator |
+| `C-c s m` | Open `*Coordinator Messages*` receipt and dispatch log |
+| `C-c s z` | Toggle Quiet Coordinator auto-folding of automated inter-agent turns (`TAB` toggles a single `▸ ⛓` chip) |
+
+## Interactive Workbenches
+
+| Command | Action |
+|---------|--------|
+| `M-x decknix-pr-review-view` (or `v` on Review Board) | Open `*PR Review*` workbench (`C-c C-c` submits directly to GitHub) |
+| `M-x decknix-plan-review` | Open `*Plan Review*` workbench for inline comments and plan approval |
+| `M-x decknix-task-journey` | Open `*Task Journey*` end-to-end ticket, session, PR, and deploy timeline |
+| `M-x decknix-session-board` | Open `*Session Board*` multi-session command centre |
+| `M-x deckmacs-token-usage` (or `RET` on sidebar `Tokens`) | Open `*Token Usage*` multi-provider and local LLM dashboard |
+
 ## Help
 
 | In-buffer | Global | Action |

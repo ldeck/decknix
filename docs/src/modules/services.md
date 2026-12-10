@@ -8,6 +8,9 @@ decknix runs a few launchd jobs. This page lists every one the framework defines
 |---------------|------|---------|--------|------------|
 | `org.nixos.emacs-server` | user agent, KeepAlive | on | `services.emacs.decknix.enable` | `modules/darwin/emacs.nix` |
 | `org.nixos.decknix-hub` | user agent | off | `decknix.services.hub.enable` | `modules/darwin/hub.nix` |
+| `org.nixos.decknix-router` | user agent, every 120s | off | `decknix.services.router.enable` | `modules/darwin/router.nix` |
+| `org.nixos.decknix-local-llm` (+ `-llm-harvest`, `-llm-train`) | user agent (on-demand + daily harvest) | off | `decknix.services.localLlm.enable` | `modules/darwin/local-llm.nix` |
+| `org.nixos.decknix-flake-live` (+ `-scheduled`, `-status`) | user agents (30m / daily / hourly) | off | `decknix.services.flakeUpdater.enable` | `modules/darwin/flake-updater.nix` |
 | `org.nixos.decknix-repo-sync` | user agent, every 3h | on | `services.decknix.repoSync.enable` | `modules/darwin/repo-sync.nix` |
 | `org.nixos.decknix-session-gc` | user agent, weekly | on | `services.decknix.sessionGc.enable` | `modules/darwin/session-gc.nix` |
 | `org.nixos.iap-proxy-<name>` | user agent per instance | off | `decknix.services.iap-proxy.enable` | `modules/darwin/iap-proxy.nix` |
@@ -80,3 +83,15 @@ launchctl kill TERM   gui/$(id -u)/org.nixos.iap-proxy-production
 ```
 
 Each instance logs to `/tmp/iap-proxy-<name>.log` and keeps its refresh token in `~/.config/iap-proxy/<name>-tokens.json` unless `tokenStorePath` says otherwise. On first start it opens the browser for consent (`autoOpenBrowser`).
+
+## Event Router (`decknix.services.router`)
+
+Polls hub feeds on a configurable interval (`intervalSecs = 120`), writes `~/.config/decknix/hub/pipeline.json`, and routes actionable events to role-specialised lanes (`shadow`, `assist`, or `active`). See [Event Router & Specialised Lanes](../cli/event-router.md).
+
+## Local LLM Distillation (`decknix.services.localLlm`)
+
+Runs an on-demand Apple Silicon MLX OpenAI-compatible server (`org.nixos.decknix-local-llm` on `:11480`), a daily `06:30` corpus harvester (`org.nixos.decknix-llm-harvest`), and an optional weekly LoRA trainer (`org.nixos.decknix-llm-train`). See [Local LLM Distillation](../cli/local-llm.md).
+
+## Flake Input Auto-Updater (`decknix.services.flakeUpdater`)
+
+Runs policy-driven lockfile updates (`live` every 30m with optional in-place live sync, `scheduled` daily at `06:15`) and hourly upstream drift auditing (`~/.config/decknix/hub/flake-inputs.json`) with automatic rollback on eval failure. See [Flake Inputs & Auto-Updating](../cli/flake-inputs.md).

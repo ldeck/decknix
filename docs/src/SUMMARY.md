@@ -45,6 +45,7 @@
     - [Productivity](./modules/ai/agent-shell/productivity.md)
     - [Integration](./modules/ai/agent-shell/integration.md)
     - [Context Awareness](./modules/ai/agent-shell/context.md)
+    - [Interactive Workbenches](./modules/ai/agent-shell/workbenches.md)
     - [Coordinator, Quiet Folding & Pipeline](./modules/ai/agent-shell/coordinator.md)
     - [Coordination Boards](./modules/ai/agent-shell/boards.md)
     - [Keybindings](./modules/ai/agent-shell/keybindings.md)

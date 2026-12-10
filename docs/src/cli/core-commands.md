@@ -481,6 +481,65 @@ decknix pull-local-changes
 decknix pull-local-changes --apply --message "docs(skills): clarify the review step"
 ```
 
+## `decknix secrets`
+
+Store credentials in the OS keychain (macOS Keychain via `security`, with a `0600` file fallback on headless hosts) so secrets never enter `~/.config/decknix` or the world-readable `/nix/store`. See [Secrets & Authentication](../configuration/secrets.md) for the full model.
+
+```bash
+decknix secrets set jira-token --org my-org          # hidden prompt (never pass secrets in argv)
+decknix secrets get jira-token --org my-org          # print raw value on stdout
+decknix secrets list --org my-org                    # list secret names only
+decknix secrets exec --org my-org --secret TOKEN=jira-token -- my-cmd
+decknix secrets migrate --org my-org                 # move legacy files out of ~/.config/decknix
+```
+
+## `decknix login`
+
+Check authentication status across configured core and organisation tools (`gh`, `gcloud`, `kargo`, etc.) and run interactive logins for expired sessions. After refreshing a login, `decknix login` automatically kickstarts `org.nixos.decknix-hub` so expired-token sidebar warnings clear immediately.
+
+```bash
+decknix login                 # check status of all configured logins
+decknix login <tool>          # run interactive login for one tool
+decknix login --all           # refresh every expired login
+```
+
+## `decknix hub`
+
+Adjust runtime settings read by `org.nixos.decknix-hub` without running a system rebuild (e.g. toggling individual pollers or inspecting live hub settings).
+
+```bash
+decknix hub --help
+```
+
+## `decknix install`, `adopt`, and `uninstall`
+
+Manage progressive [Adoption Tiers](../configuration/adoption.md) (`0` CLI/shell through `4` full Emacs + Agent Shell + services) via `~/.config/decknix/adoption.toml`.
+
+```bash
+decknix install --tier 2                 # install up to tier 2
+decknix adopt --tier 3                   # promote to tier 3
+decknix adopt --component emacs          # adopt one component
+decknix uninstall --component emacs      # remove one component cleanly
+```
+
+## `decknix doctor`
+
+Verify system health, Nix store links, launchd agents, and configuration integrity, or scan for leftover artifacts after uninstalling a tier or component.
+
+```bash
+decknix doctor
+decknix doctor --leftovers
+```
+
+## `decknix brew`
+
+Read-only Homebrew audit helper that classifies installed Homebrew formulae and casks as `duplicate` (already managed by Nix), `migratable` (available in nixpkgs/nix-casks), or `keep`.
+
+```bash
+decknix brew audit
+decknix brew audit --json
+```
+
 ## `decknix help`
 
 Show help for all commands, including dynamically discovered extensions.
