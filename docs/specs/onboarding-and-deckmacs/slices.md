@@ -147,7 +147,7 @@ Dependency summary:
 
 ## 14. Simple default Emacs and optional deckmacs ✓
 
-- Status: **Completed** (`decknix.editors.emacs.flavour = none | basic | deckmacs | custom` implemented in `modules/home/options/editors/profiles.nix`, defaulting to `basic` for Tiers 1–3 and `deckmacs` for Tier 4+; verified by `checks.<system>.adoption-tiers`).
+- Status: **Completed** (`decknix.editors.emacs.flavour = none | basic | deckmacs | custom` implemented in `modules/home/options/editors/profiles.nix`, defaulting to `basic` for Tiers 1–3 and `deckmacs` for Tier 4+; hard `inputs.deckmacs` removed from `decknix/flake.nix` and `flake.lock`; verified by `checks.<system>.adoption-tiers` with zero `inputs.deckmacs` on Tiers 1–3).
 - Repo: decknix, template. External: none. Decision 2 (`basic` is the default; tier 4 adds deckmacs).
 - Depends on: 7, 9.
 - Change: `decknix.editors.emacs.flavour = none | basic | deckmacs | custom`; `basic` module in decknix; decknix drops its hard `deckmacs` input; the generated user flake adds the deckmacs input only for tier 4 or 5; existing installs keep deckmacs via their adoption file.

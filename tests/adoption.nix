@@ -13,18 +13,48 @@ let
   lib = pkgs.lib;
   user = "test";
 
-  systemFor = fixture: (self.lib.mkSystem {
-    inputs = inputs // { decknix = self; };
+  # Lightweight stub for the external `deckmacs` flake so Tier 4+ fixtures
+  # exercise decknix's optional `inputs.deckmacs` wiring without pinning
+  # `deckmacs` as a hard flake input of `decknix` itself.
+  stubDeckmacs = {
+    homeManagerModules.default = { lib, config, ... }: {
+      options.programs.emacs.decknix = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = config.decknix.adoption.components.emacs.enable or true;
+        };
+      } // lib.genAttrs [
+        "completion" "editing" "ui" "undo" "project" "development"
+        "magit" "treemacs" "languages" "welcome" "lsp" "org" "http" "agentShell"
+      ] (_: {
+        enable = lib.mkEnableOption "stub";
+      });
+    };
+    darwinModules.daemon = { lib, config, ... }: {
+      options.services.emacs.decknix.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = config.decknix.adoption.components.emacs.enable or true;
+      };
+      config = lib.mkIf config.services.emacs.decknix.enable {
+        launchd.user.agents.emacs-server.serviceConfig.ProgramArguments = [ "/bin/true" ];
+      };
+    };
+  };
+
+  systemFor = fixture: extraInputs: (self.lib.mkSystem {
+    inputs = inputs // { decknix = self; } // extraInputs;
     settings = { username = user; hostname = "test"; system = "aarch64-darwin"; };
     configDir = ./fixtures + "/${fixture}";
   }).darwinConfigurations.default;
 
-  observe = fixture:
+  observe = fixture: extraInputs:
     let
-      sys = systemFor fixture;
+      sys = systemFor fixture extraInputs;
       c = sys.config;
       hm = c.home-manager.users.${user};
       manifest = c.system.build.decknixManifest.data;
+      hasEmacsHome = (hm.programs.emacs ? decknix) && (hm.programs.emacs.decknix.enable or false);
+      hasEmacsDaemon = (c.services ? emacs) && (c.services.emacs ? decknix) && (c.services.emacs.decknix.enable or false);
     in {
       inherit sys manifest;
       tier = c.decknix.adoption.tier;
@@ -38,9 +68,9 @@ let
         linux-builder = c.decknix.linuxBuilder.enable;
         repo-sync = c.services.decknix.repoSync.enable;
         session-gc = c.services.decknix.sessionGc.enable;
-        emacs-home = hm.programs.emacs.decknix.enable;
-        emacs-basic = hm.programs.emacs.enable && !hm.programs.emacs.decknix.enable;
-        emacs-daemon = c.services.emacs.decknix.enable;
+        emacs-home = hasEmacsHome;
+        emacs-basic = hm.programs.emacs.enable && !hasEmacsHome;
+        emacs-daemon = hasEmacsDaemon;
         # Home and system layers must agree on the adopted state.
         home-tier-matches = hm.decknix.adoption.tier == c.decknix.adoption.tier;
       };
@@ -64,7 +94,7 @@ let
 
   expectSystem = fixture: spec:
     let
-      o = observe fixture;
+      o = observe fixture (spec.extraInputs or { });
       check = expect fixture o;
       labels = o.manifest.launchd.userAgents ++ o.manifest.launchd.daemons;
     in
@@ -90,12 +120,13 @@ let
   };
 
   cases = {
-    # No adoption.toml: the pre-tier install, which must keep everything.
-    config-empty = { tier = 4; fromFile = false; on = allOn; labels = labelsFor allOn; };
+    # No adoption.toml: the pre-tier install with deckmacs, which must keep everything.
+    config-empty = { tier = 4; fromFile = false; on = allOn; labels = labelsFor allOn; extraInputs = { deckmacs = stubDeckmacs; }; };
+    # Tiers 1-3 evaluate with NO `inputs.deckmacs` at all (zero deckmacs fetch).
     adoption-tier1 = { tier = 1; fromFile = true; on = upTo 1; labels = labelsFor (upTo 1); };
     adoption-tier2 = { tier = 2; fromFile = true; on = upTo 2; labels = labelsFor (upTo 2); };
     adoption-tier3 = { tier = 3; fromFile = true; on = upTo 3; labels = labelsFor (upTo 3); };
-    adoption-tier4 = { tier = 4; fromFile = true; on = upTo 4; labels = labelsFor (upTo 4); };
+    adoption-tier4 = { tier = 4; fromFile = true; on = upTo 4; labels = labelsFor (upTo 4); extraInputs = { deckmacs = stubDeckmacs; }; };
     adoption-tier3-no-builder =
       let on = upTo 3 // { linux-builder = false; }; in
       { tier = 3; fromFile = true; inherit on; labels = labelsFor on;
@@ -105,7 +136,7 @@ let
   # Invalid files must fail evaluation rather than silently fall back.
   rejected = [ "adoption-tier0" "adoption-unknown-component" ];
   rejects = fixture:
-    lib.assertMsg (!(builtins.tryEval (systemFor fixture).config.decknix.adoption.tier).success)
+    lib.assertMsg (!(builtins.tryEval (systemFor fixture { }).config.decknix.adoption.tier).success)
       "adoption fixture ${fixture} should be rejected but evaluated";
 
   # Custom Emacs flake (`inputs.emacs-flake`) auto-imports home/darwin modules

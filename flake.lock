@@ -1,25 +1,5 @@
 {
   "nodes": {
-    "deckmacs": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1796269316,
-        "narHash": "sha256-ZfzW2C5uxh5s8TFKQE/XKcIJHXL+zgaTkp95ZqjSkWs=",
-        "owner": "ldeck",
-        "repo": "deckmacs",
-        "rev": "77442a4fe826f26a1387600651aa015c9b5550e8",
-        "type": "github"
-      },
-      "original": {
-        "owner": "ldeck",
-        "repo": "deckmacs",
-        "type": "github"
-      }
-    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": "nixpkgs-lib"
@@ -185,7 +165,6 @@
     },
     "root": {
       "inputs": {
-        "deckmacs": "deckmacs",
         "flake-parts": "flake-parts",
         "home-manager": "home-manager",
         "nix-casks": "nix-casks",
