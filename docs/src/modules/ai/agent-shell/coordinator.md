@@ -36,5 +36,6 @@ Automated turns arriving via `[decknix message ...]` or `[decknix spawn ...]` ar
 - **`Tokens` section & `*Token Usage*` workbench (`M-x deckmacs-token-usage`):**
   - Distinct provider Nerd Font icons (`✻` Claude, `` Codex, `` Antigravity, `` Vertex AI, `` local `decknix-llm`).
   - `TAB` on any account row expands per-harness/model/thinking 24h & 7d usage (or per-task shadow confidence for `decknix` local LLM).
-- **`Disk` footer:**
+- **`Disk` & `Inputs` footer:**
   - Zero-subprocess 1-line free-space indicator at the bottom of `*Agent Sidebar*` via Emacs's native `(file-system-info "~")`, colour-escalating at `>= 80%` (amber) and `>= 92%` (bold red).
+  - Directly below `Disk`, a zero-subprocess mtime-cached `Inputs` footer reads `~/.config/decknix/hub/flake-inputs.json` (`✓ N current` or `N behind (X live)`). Click or press `RET` (or run `M-x deckmacs-flake-inputs`) to open `*Flake Inputs*` (`g` refresh upstream, `u` update input at point, `L` update all `live` inputs in-place).

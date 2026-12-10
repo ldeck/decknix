@@ -1644,6 +1644,19 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
             if !args.dry_run {
                 let _ = write_pipeline_feed(&config_dir.join("hub"), &feed);
                 state.save(&router_state_dir)?;
+                for ev in events.iter().take(3) {
+                    if crate::llm::shadow_eval_router_event(
+                        &ev.rule_id,
+                        &ev.subject,
+                        &ev.intended_role,
+                        &ev.message,
+                        now,
+                    )
+                    .is_none()
+                    {
+                        break;
+                    }
+                }
             }
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&events)?);

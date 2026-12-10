@@ -1271,6 +1271,144 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
     }
 }
 
+/// Map a router rule ID to its `decknix-llm` shadow-evaluation task bucket.
+pub fn task_for_router_rule(rule_id: &str) -> &'static str {
+    match rule_id {
+        "pr.merge_ready"
+        | "kargo.dev_stg_reverify"
+        | "kargo.prd_ready"
+        | "kargo.stage_failed"
+        | "kargo.build_failed" => "shipper-gate",
+        "pr.changes_requested"
+        | "pr.approved_with_comments"
+        | "pr.approval_dismissed" => "shepherd-triage",
+        "lane.blocked_turn" => "turn-classifier",
+        _ => "shepherd-triage",
+    }
+}
+
+/// Compare a local model's raw response against the expected router role.
+/// Accepts JSON (`{"role": "shipper"}`), fenced JSON blocks, or a plain role word.
+pub fn evaluate_router_shadow_response(got: &str, expected_role: &str) -> bool {
+    let trimmed = got.trim();
+    let candidate = if trimmed.starts_with("```") {
+        trimmed
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.trim_start().starts_with("```"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        trimmed.to_string()
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(candidate.trim()) {
+        if let Some(role) = v.get("role").and_then(Value::as_str) {
+            return role.trim().eq_ignore_ascii_case(expected_role);
+        }
+    }
+    if let Some(start) = candidate.find('{') {
+        if let Some(end) = candidate.rfind('}') {
+            if let Ok(v) = serde_json::from_str::<Value>(&candidate[start..=end]) {
+                if let Some(role) = v.get("role").and_then(Value::as_str) {
+                    return role.trim().eq_ignore_ascii_case(expected_role);
+                }
+            }
+        }
+    }
+    candidate
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '.')
+        .eq_ignore_ascii_case(expected_role)
+}
+
+/// Non-blocking shadow evaluation of a single routed event against the live
+/// local MLX server (`127.0.0.1:11480`). Returns `None` immediately when the
+/// server is offline so dormant hosts pay zero latency.
+pub fn shadow_eval_router_event(
+    rule_id: &str,
+    subject: &str,
+    intended_role: &str,
+    message: &str,
+    now: i64,
+) -> Option<bool> {
+    let endpoint = std::env::var("DECKNIX_LLM_ENDPOINT")
+        .unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string());
+    if !check_local_server(&endpoint) {
+        return None;
+    }
+    let (_, _, _, llm_dir, hub_dir) = default_paths();
+    let evals_path = llm_dir.join("evals.jsonl");
+    let adapter = active_adapter_name(&llm_dir).unwrap_or_else(|| "none (base)".to_string());
+    let task = task_for_router_rule(rule_id);
+    let (clean_msg, _) = scrub_secrets(&truncate_chars(message, 600));
+
+    let payload = json!({
+        "model": DEFAULT_BASE_MODEL,
+        "temperature": 0.0,
+        "max_tokens": 48,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You route software delivery events to one lane role: shipper, shepherd, builder, verifier, or coordinator. Respond ONLY with compact JSON: {\"role\":\"<role>\"}."
+            },
+            {
+                "role": "user",
+                "content": format!("rule={}\nsubject={}\nsummary={}", rule_id, subject, clean_msg)
+            }
+        ]
+    });
+    let url = format!("{}/v1/chat/completions", endpoint.trim_end_matches('/'));
+    let out = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "8",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &payload.to_string(),
+            &url,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let resp: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let got = resp
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)?;
+    let agree = evaluate_router_shadow_response(got, intended_role);
+    let est_tokens = ((clean_msg.len() + 180) as u64) / 4;
+
+    let _ = append_eval(
+        &evals_path,
+        &EvalRecord {
+            ts: now,
+            task: task.to_string(),
+            teacher: "router-rule".to_string(),
+            adapter,
+            agree,
+            tokens_saved: est_tokens,
+        },
+    );
+
+    let prev: Option<LlmConfidenceFeed> = fs::read_to_string(hub_dir.join("llm-confidence.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let corpus = prev.as_ref().map(|p| p.corpus.clone()).unwrap_or_default();
+    let mut by_task = BTreeMap::new();
+    if let Some(p) = prev {
+        for t in p.tasks {
+            by_task.insert(t.name, t.examples);
+        }
+    }
+    let evals = load_evals(&evals_path);
+    let feed = compute_confidence_feed(corpus, &by_task, &evals, &endpoint, true, now);
+    let _ = write_confidence_feed(&hub_dir, &feed);
+    Some(agree)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1382,5 +1520,19 @@ mod tests {
         fs::write(ad.join("adapters.safetensors"), b"ok").unwrap();
         let s_tuned = build_serve_args(DEFAULT_BASE_MODEL, "127.0.0.1", 11480, Some(&ad));
         assert!(s_tuned.contains(&"--adapter-path".to_string()));
+    }
+
+    #[test]
+    fn router_shadow_eval_mapping_and_response_parser() {
+        assert_eq!(task_for_router_rule("pr.merge_ready"), "shipper-gate");
+        assert_eq!(task_for_router_rule("kargo.build_failed"), "shipper-gate");
+        assert_eq!(task_for_router_rule("pr.changes_requested"), "shepherd-triage");
+        assert_eq!(task_for_router_rule("lane.blocked_turn"), "turn-classifier");
+
+        assert!(evaluate_router_shadow_response(r#"{"role":"shipper"}"#, "shipper"));
+        assert!(!evaluate_router_shadow_response(r#"{"role":"shepherd"}"#, "shipper"));
+        assert!(evaluate_router_shadow_response("```json\n{\"role\": \"shepherd\"}\n```", "shepherd"));
+        assert!(evaluate_router_shadow_response("Sure: {\"role\": \"coordinator\"}", "coordinator"));
+        assert!(evaluate_router_shadow_response("shipper.", "shipper"));
     }
 }

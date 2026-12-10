@@ -17,6 +17,7 @@
    - Exposed to Pi via `~/.pi/agent/models.json` (`decknix.ai.pi.models`) as the `local` (`v0` / `loc` / `mlx`) engine room.
 4. **Shadow Evaluation & Confidence Gate (`decknix llm shadow-eval` / `eval-record`):**
    - Evaluates held-out `valid.jsonl` tasks (`turn-classifier`, `bot-pr-review`, `pr-review`, `shepherd-triage`, `shipper-gate`) against the live local server, compares against frontier labels, and records rolling 50-sample agreement in `~/.local/state/decknix/llm/evals.jsonl`.
+   - `decknix router tick` / `daemon` also automatically runs bounded (max 3/tick, 8s timeout) shadow evaluations against `:11480` on live PR/Kargo/lane transitions whenever the local server is online (zero latency when dormant), updating `llm-confidence.json` continuously.
    - Tasks stay in `shadow` mode until rolling agreement reaches `>= 95%` over `N >= 30` samples, then transition to `ready`.
 
 ## Commands
