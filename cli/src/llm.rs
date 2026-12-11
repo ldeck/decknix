@@ -433,7 +433,11 @@ fn teacher_weight(model: &str) -> f64 {
     let m = model.to_ascii_lowercase();
     if m.contains("opus-5-5") || m.contains("gemini-4-neon") || m.contains("gemini-4-carbon") {
         1.5
-    } else if m.contains("sonnet-5-5") || m.contains("gpt-6.2") || m.contains("gemini-4-hydrogen") {
+    } else if m.contains("sonnet-5-5")
+        || m.contains("gpt-6")
+        || m.contains("gpt-5.6")
+        || m.contains("gemini-4-hydrogen")
+    {
         1.2
     } else {
         0.9
@@ -458,35 +462,74 @@ fn extract_text_content(content: &Value) -> String {
     }
 }
 
-/// Harvest recent user->assistant decision pairs from Claude & Pi JSONL transcripts.
+fn read_transcript_file(path: &Path) -> Option<String> {
+    if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+        let f = fs::File::open(path).ok()?;
+        let mut decoder = zstd::stream::read::Decoder::new(f).ok()?;
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut out).ok()?;
+        Some(out)
+    } else {
+        fs::read_to_string(path).ok()
+    }
+}
+
+fn collect_transcript_files(dir: &Path, cutoff: SystemTime, is_pi: bool, out: &mut Vec<(SystemTime, PathBuf, bool)>) {
+    if !dir.exists() {
+        return;
+    }
+    let mut found = Vec::new();
+    walk_files_matching(dir, ".jsonl", &mut found);
+    walk_files_matching(dir, ".jsonl.zst", &mut found);
+    for p in found {
+        if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
+            if mt >= cutoff {
+                out.push((mt, p, is_pi));
+            }
+        }
+    }
+}
+
+/// Harvest recent user->assistant decision pairs from Claude & Pi JSONL/ZST transcripts
+/// (both live session directories and `decknix session gc` archives).
 pub fn harvest_transcripts(
     claude_dir: &Path,
     pi_dir: &Path,
     since_days: u64,
     max_files: usize,
 ) -> (Vec<TrainingExample>, usize) {
+    let archive_root = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/state/decknix/session-archive");
+    harvest_transcripts_with_archive(
+        claude_dir,
+        pi_dir,
+        Some(&archive_root),
+        since_days,
+        max_files,
+    )
+}
+
+pub fn harvest_transcripts_with_archive(
+    claude_dir: &Path,
+    pi_dir: &Path,
+    archive_root: Option<&Path>,
+    since_days: u64,
+    max_files: usize,
+) -> (Vec<TrainingExample>, usize) {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(since_days * 86400))
         .unwrap_or(UNIX_EPOCH);
+    let archive_cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(since_days.max(90) * 86400))
+        .unwrap_or(UNIX_EPOCH);
 
     let mut jsonl_files: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
-    let mut cfiles = Vec::new();
-    walk_files_matching(claude_dir, ".jsonl", &mut cfiles);
-    for p in cfiles {
-        if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
-            if mt >= cutoff {
-                jsonl_files.push((mt, p, false));
-            }
-        }
-    }
-    let mut pfiles = Vec::new();
-    walk_files_matching(pi_dir, ".jsonl", &mut pfiles);
-    for p in pfiles {
-        if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
-            if mt >= cutoff {
-                jsonl_files.push((mt, p, true));
-            }
-        }
+    collect_transcript_files(claude_dir, cutoff, false, &mut jsonl_files);
+    collect_transcript_files(pi_dir, cutoff, true, &mut jsonl_files);
+    if let Some(arch) = archive_root {
+        collect_transcript_files(&arch.join("pi"), archive_cutoff, true, &mut jsonl_files);
+        collect_transcript_files(&arch.join("claude"), cutoff, false, &mut jsonl_files);
     }
     jsonl_files.sort_by(|a, b| b.0.cmp(&a.0));
     jsonl_files.truncate(max_files);
@@ -495,16 +538,13 @@ pub fn harvest_transcripts(
     let mut redacted = 0usize;
 
     for (_, path, is_pi) in jsonl_files {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some(raw) = read_transcript_file(&path) else {
             continue;
         };
         let mut last_user: Option<String> = None;
-        let mut taken_from_file = 0usize;
+        let mut per_model: BTreeMap<String, Vec<TrainingExample>> = BTreeMap::new();
 
         for line in raw.lines() {
-            if taken_from_file >= 4 {
-                break;
-            }
             let Ok(obj) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
@@ -558,7 +598,7 @@ pub fn harvest_transcripts(
                 let (clean_a, r2) = scrub_secrets(&truncate_chars(&text, 2500));
                 redacted += r1 + r2;
 
-                examples.push(TrainingExample {
+                let ex = TrainingExample {
                     task: task.to_string(),
                     source: if is_pi {
                         "pi_transcripts".to_string()
@@ -581,8 +621,24 @@ pub fn harvest_transcripts(
                             content: clean_a,
                         },
                     ],
-                });
-                taken_from_file += 1;
+                };
+                per_model.entry(model.to_string()).or_default().push(ex);
+            }
+        }
+
+        // Take up to the 12 most recent turns per distinct model in the file
+        // (capped at 32 per file) so long-lived sessions don't starve newer
+        // models such as gemini-4-neon or gpt-6-sol behind older head turns.
+        let mut added_for_file = 0usize;
+        for (_model, mut list) in per_model {
+            let take = list.len().min(12);
+            let start = list.len() - take;
+            for ex in list.drain(start..) {
+                if added_for_file >= 32 {
+                    break;
+                }
+                examples.push(ex);
+                added_for_file += 1;
             }
         }
     }
@@ -1534,5 +1590,56 @@ mod tests {
         assert!(evaluate_router_shadow_response("```json\n{\"role\": \"shepherd\"}\n```", "shepherd"));
         assert!(evaluate_router_shadow_response("Sure: {\"role\": \"coordinator\"}", "coordinator"));
         assert!(evaluate_router_shadow_response("shipper.", "shipper"));
+    }
+
+    #[test]
+    fn harvest_transcripts_reads_archived_zst_codex_and_samples_newer_models() {
+        let tmp = tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        let pi_dir = tmp.path().join("pi");
+        let arch_pi = tmp.path().join("archive/pi");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::create_dir_all(&arch_pi).unwrap();
+
+        // Live Pi session with 6 old argon turns followed by 2 newer neon turns
+        let mut live_lines = String::new();
+        for i in 0..6 {
+            live_lines.push_str(&format!(
+                "{}\n{}\n",
+                json!({"type":"message","message":{"role":"user","content":format!("Old request number {} about merging PR cleanly", i)}}),
+                json!({"type":"message","message":{"role":"assistant","model":"gemini-4-argon","content":format!("Old assistant response {} verified and ready to proceed.", i)}}),
+            ));
+        }
+        for i in 0..2 {
+            live_lines.push_str(&format!(
+                "{}\n{}\n",
+                json!({"type":"message","message":{"role":"user","content":format!("New neon request {} about copilot review comment", i)}}),
+                json!({"type":"message","message":{"role":"assistant","model":"gemini-4-neon","content":format!("New neon assistant answer {} addressing review feedback cleanly.", i)}}),
+            ));
+        }
+        fs::write(pi_dir.join("live.jsonl"), live_lines).unwrap();
+
+        // Archived .jsonl.zst Pi session containing gpt-6-sol Codex turns
+        let codex_raw = format!(
+            "{}\n{}\n",
+            json!({"type":"message","message":{"role":"user","content":"Check kargo promotion readiness and merge status for widgets"}}),
+            json!({"type":"message","message":{"role":"assistant","model":"gpt-6-sol","content":"Verified kargo stages are healthy and ready for promotion gate."}}),
+        );
+        let zst_path = arch_pi.join("codex-session.jsonl.zst");
+        let mut enc = zstd::stream::write::Encoder::new(fs::File::create(&zst_path).unwrap(), 3).unwrap();
+        std::io::Write::write_all(&mut enc, codex_raw.as_bytes()).unwrap();
+        enc.finish().unwrap();
+
+        let (examples, _) = harvest_transcripts_with_archive(
+            &claude_dir,
+            &pi_dir,
+            Some(&tmp.path().join("archive")),
+            30,
+            20,
+        );
+        assert!(examples.iter().any(|e| e.teacher == "gemini-4-neon"));
+        assert!(examples.iter().any(|e| e.teacher == "gpt-6-sol"));
+        assert!(examples.iter().any(|e| e.teacher == "gemini-4-argon"));
     }
 }

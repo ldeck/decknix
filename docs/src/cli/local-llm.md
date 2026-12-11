@@ -5,7 +5,7 @@
 ## Four-Stage Distillation Loop
 
 1. **Harvest (`decknix llm harvest`):**
-   - Scans PR review pairs (`~/.local/state/decknix/reviews/**/ctx.json` + `plan.json`), dispatch receipts (`~/.local/state/decknix/agent-dispatch/receipts/*.answered.json`), and recent Claude/Pi transcripts.
+   - Scans PR review pairs (`~/.local/state/decknix/reviews/**/ctx.json` + `plan.json`), dispatch receipts (`~/.local/state/decknix/agent-dispatch/receipts/*.answered.json`), and live + archived (`.jsonl` and `.jsonl.zst`) Claude/Pi/Codex transcripts (sampling the newest turns per distinct teacher model so long sessions include `gemini-4-neon`, `gpt-6-sol`, `claude-opus-5-5`, and `claude-sonnet-5-5`).
    - Redacts credentials and tokens (GitHub, Slack, Anthropic, OpenAI, Google, Atlassian, Bearer tokens, private keys) before writing disk datasets.
    - Emits deterministic 90/10 chat JSONL under `~/.local/state/decknix/llm/datasets/{train,valid}.jsonl` and updates `~/.config/decknix/hub/llm-confidence.json` atomically.
 2. **Train (`decknix llm train`):**
