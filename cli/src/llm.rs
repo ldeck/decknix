@@ -524,15 +524,21 @@ pub fn harvest_transcripts_with_archive(
         .checked_sub(Duration::from_secs(since_days.max(90) * 86400))
         .unwrap_or(UNIX_EPOCH);
 
-    let mut jsonl_files: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
-    collect_transcript_files(claude_dir, cutoff, false, &mut jsonl_files);
-    collect_transcript_files(pi_dir, cutoff, true, &mut jsonl_files);
+    let mut claude_files: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
+    let mut pi_files: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
+    collect_transcript_files(claude_dir, cutoff, false, &mut claude_files);
+    collect_transcript_files(pi_dir, cutoff, true, &mut pi_files);
     if let Some(arch) = archive_root {
-        collect_transcript_files(&arch.join("pi"), archive_cutoff, true, &mut jsonl_files);
-        collect_transcript_files(&arch.join("claude"), cutoff, false, &mut jsonl_files);
+        collect_transcript_files(&arch.join("pi"), archive_cutoff, true, &mut pi_files);
+        collect_transcript_files(&arch.join("claude"), cutoff, false, &mut claude_files);
     }
-    jsonl_files.sort_by(|a, b| b.0.cmp(&a.0));
-    jsonl_files.truncate(max_files);
+    claude_files.sort_by(|a, b| b.0.cmp(&a.0));
+    claude_files.truncate(max_files);
+    pi_files.sort_by(|a, b| b.0.cmp(&a.0));
+    pi_files.truncate(max_files);
+    let mut jsonl_files = Vec::with_capacity(claude_files.len() + pi_files.len());
+    jsonl_files.append(&mut claude_files);
+    jsonl_files.append(&mut pi_files);
 
     let mut examples = Vec::new();
     let mut redacted = 0usize;
@@ -1176,12 +1182,14 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
                 if ex.messages.len() < 3 {
                     continue;
                 }
+                let sys_content = format!("{} /no_think", ex.messages[0].content);
                 let payload = json!({
                     "model": DEFAULT_BASE_MODEL,
                     "temperature": 0.0,
                     "max_tokens": 256,
+                    "chat_template_kwargs": { "enable_thinking": false },
                     "messages": [
-                        {"role": ex.messages[0].role, "content": ex.messages[0].content},
+                        {"role": ex.messages[0].role, "content": sys_content},
                         {"role": ex.messages[1].role, "content": ex.messages[1].content}
                     ]
                 });
@@ -1205,17 +1213,17 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
                 let Ok(resp) = serde_json::from_slice::<Value>(&out.stdout) else {
                     continue;
                 };
-                let got = resp
+                let got_raw = resp
                     .pointer("/choices/0/message/content")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                    .unwrap_or("");
+                let got = strip_think_tags(got_raw);
                 let expected = ex.messages[2].content.trim();
                 let is_agree = match (
-                    serde_json::from_str::<Value>(got),
-                    serde_json::from_str::<Value>(expected),
+                    extract_json_value(&got),
+                    serde_json::from_str::<Value>(expected).ok(),
                 ) {
-                    (Ok(g), Ok(e)) => {
+                    (Some(g), Some(e)) => {
                         if let (Some(gs), Some(es)) = (g.get("state"), e.get("state")) {
                             gs == es
                         } else if let (Some(gv), Some(ev)) = (g.get("verdict"), e.get("verdict")) {
@@ -1343,32 +1351,52 @@ pub fn task_for_router_rule(rule_id: &str) -> &'static str {
     }
 }
 
-/// Compare a local model's raw response against the expected router role.
-/// Accepts JSON (`{"role": "shipper"}`), fenced JSON blocks, or a plain role word.
-pub fn evaluate_router_shadow_response(got: &str, expected_role: &str) -> bool {
-    let trimmed = got.trim();
-    let candidate = if trimmed.starts_with("```") {
+/// Strip Qwen3 `<think>...</think>` blocks and markdown code fences from a model reply.
+pub fn strip_think_tags(s: &str) -> String {
+    let mut out = s.trim().to_string();
+    while let Some(start) = out.find("<think>") {
+        if let Some(end) = out[start..].find("</think>") {
+            out.replace_range(start..start + end + "</think>".len(), "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.starts_with("```") {
         trimmed
             .lines()
             .skip(1)
             .take_while(|l| !l.trim_start().starts_with("```"))
             .collect::<Vec<_>>()
             .join("\n")
+            .trim()
+            .to_string()
     } else {
         trimmed.to_string()
-    };
-    if let Ok(v) = serde_json::from_str::<Value>(candidate.trim()) {
+    }
+}
+
+fn extract_json_value(s: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
+        return Some(v);
+    }
+    let start = s.find('{')?;
+    let end = s.rfind('}')?;
+    if end > start {
+        serde_json::from_str::<Value>(&s[start..=end]).ok()
+    } else {
+        None
+    }
+}
+
+/// Compare a local model's raw response against the expected router role.
+/// Accepts JSON (`{"role": "shipper"}`), `<think>`-prefixed or fenced JSON, or a plain role word.
+pub fn evaluate_router_shadow_response(got: &str, expected_role: &str) -> bool {
+    let candidate = strip_think_tags(got);
+    if let Some(v) = extract_json_value(&candidate) {
         if let Some(role) = v.get("role").and_then(Value::as_str) {
             return role.trim().eq_ignore_ascii_case(expected_role);
-        }
-    }
-    if let Some(start) = candidate.find('{') {
-        if let Some(end) = candidate.rfind('}') {
-            if let Ok(v) = serde_json::from_str::<Value>(&candidate[start..=end]) {
-                if let Some(role) = v.get("role").and_then(Value::as_str) {
-                    return role.trim().eq_ignore_ascii_case(expected_role);
-                }
-            }
         }
     }
     candidate
@@ -1402,10 +1430,11 @@ pub fn shadow_eval_router_event(
         "model": DEFAULT_BASE_MODEL,
         "temperature": 0.0,
         "max_tokens": 48,
+        "chat_template_kwargs": { "enable_thinking": false },
         "messages": [
             {
                 "role": "system",
-                "content": "You route software delivery events to one lane role: shipper, shepherd, builder, verifier, or coordinator. Respond ONLY with compact JSON: {\"role\":\"<role>\"}."
+                "content": "You route software delivery events to one lane role: shipper, shepherd, builder, verifier, or coordinator. Respond ONLY with compact JSON: {\"role\":\"<role>\"}. /no_think"
             },
             {
                 "role": "user",
