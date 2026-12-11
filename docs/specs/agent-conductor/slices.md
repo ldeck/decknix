@@ -4,7 +4,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 0: `*PR Review*` Quick-Wins (`deckmacs`)
+## Slice 0: `*PR Review*` Quick-Wins (`deckmacs`) ✓
+
+- **Status:** **Completed** (bot/Dependabot/ops auto-draft plan synthesis, stale-review banner + `R` incremental `compare/OLD...NEW` diff / `C-u R` agent re-review, and one-key `S` bot-PR ship action in `*PR Review*` and `*Review Board*`; 15/15 ERT tests passing in `decknix-pr-review-view-test.el`).
 **Goal:** Close the three immediate review-workflow gaps without waiting for the Conductor bus.
 - **Changes:**
   1. Enable `v` (`*PR Review*`) for Dependabot and ops/bot-authored PRs (synthesise a clean default review plan from `ctx.json` / GitHub diff metadata when no full review plan file exists yet, or trigger a fast bot-PR analysis).
