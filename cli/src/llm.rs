@@ -1186,7 +1186,7 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
                 let payload = json!({
                     "model": DEFAULT_BASE_MODEL,
                     "temperature": 0.0,
-                    "max_tokens": 256,
+                    "max_tokens": 512,
                     "chat_template_kwargs": { "enable_thinking": false },
                     "messages": [
                         {"role": ex.messages[0].role, "content": sys_content},
@@ -1219,21 +1219,7 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
                     .unwrap_or("");
                 let got = strip_think_tags(got_raw);
                 let expected = ex.messages[2].content.trim();
-                let is_agree = match (
-                    extract_json_value(&got),
-                    serde_json::from_str::<Value>(expected).ok(),
-                ) {
-                    (Some(g), Some(e)) => {
-                        if let (Some(gs), Some(es)) = (g.get("state"), e.get("state")) {
-                            gs == es
-                        } else if let (Some(gv), Some(ev)) = (g.get("verdict"), e.get("verdict")) {
-                            gv == ev
-                        } else {
-                            g == e
-                        }
-                    }
-                    _ => got.eq_ignore_ascii_case(expected),
-                };
+                let is_agree = compare_shadow_outputs(&got, expected);
                 let est_tokens = (ex.messages[1].content.len() + ex.messages[2].content.len()) as u64 / 4;
                 append_eval(
                     &evals_path,
@@ -1388,6 +1374,35 @@ fn extract_json_value(s: &str) -> Option<Value> {
     } else {
         None
     }
+}
+
+fn extract_json_str_field(s: &str, key: &str) -> Option<String> {
+    if let Some(v) = extract_json_value(s) {
+        if let Some(val) = v.get(key).and_then(Value::as_str) {
+            return Some(val.trim().to_string());
+        }
+    }
+    let pat = format!(r#""{}"\s*:\s*"([^"]+)""#, regex::escape(key));
+    let re = Regex::new(&pat).ok()?;
+    re.captures(s)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
+}
+
+pub fn compare_shadow_outputs(got: &str, expected: &str) -> bool {
+    if let Ok(e) = serde_json::from_str::<Value>(expected) {
+        for field in ["state", "verdict", "role"] {
+            if let Some(ev) = e.get(field).and_then(Value::as_str) {
+                return extract_json_str_field(got, field)
+                    .map(|gv| gv.eq_ignore_ascii_case(ev))
+                    .unwrap_or(false);
+            }
+        }
+        if let Some(g) = extract_json_value(got) {
+            return g == e;
+        }
+    }
+    got.trim().eq_ignore_ascii_case(expected.trim())
 }
 
 /// Compare a local model's raw response against the expected router role.
