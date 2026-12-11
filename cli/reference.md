@@ -29,6 +29,7 @@ Commands:
   router              Model-free event router for role-specialised agent lanes (shipper, shepherd, builder, verifier, coordinator)
   llm                 Continuous local LLM distillation, corpus harvesting, and shadow confidence tracking
   inputs              Inspect flake input drift vs upstream and run policy-driven lockfile updates (`live`, `scheduled`, `notify`, `pinned`)
+  bus                 Agent Conductor local EventBus (Kafka-shaped SQLite WAL topics, threads, channels & DecisionCards)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -1869,6 +1870,292 @@ Options:
 
       --json
           Output JSON summary
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus`
+
+```text
+Agent Conductor local EventBus (Kafka-shaped SQLite WAL topics, threads, channels & DecisionCards)
+
+Usage: decknix bus <COMMAND>
+
+Commands:
+  publish         Publish a typed packet onto a topic (idempotent when --correlation-id is set)
+  poll            Poll packets for a consumer group across one or more topics
+  history         Show ordered packet history for a mission / thread partition key
+  channels        Manage Discord-style channels / topics
+  decisions       List open DecisionCards sorted by priority (P0 -> P3)
+  answer          Answer a single DecisionCard immediately (emits a DecisionAnswer packet)
+  defer           Defer / snooze a single DecisionCard without blocking other cards
+  export-summary  Export atomic ~/.config/decknix/hub/conductor-summary.json projection
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix bus publish`
+
+```text
+Publish a typed packet onto a topic (idempotent when --correlation-id is set)
+
+Usage: decknix bus publish [OPTIONS] --topic <TOPIC> --key <KEY>
+
+Options:
+      --topic <TOPIC>
+          Topic name (e.g. decisions, directives, progress, artifacts)
+
+      --key <KEY>
+          Partition key identifying the mission / thread (e.g. ORG-123, acme/widgets#42)
+
+      --kind <KIND>
+          Packet kind: directive | progress | decision | answer | artifact
+
+          [default: directive]
+
+      --parent <PARENT>
+          Optional parent packet ID (for threading corrections, updates, or answers)
+
+      --correlation-id <CORRELATION_ID>
+          Optional idempotency correlation key (unique per topic)
+
+      --priority <PRIORITY>
+          Priority tier: 0 (P0 Urgent) .. 3 (P3 Maintenance)
+
+          [default: 2]
+
+      --channel <CHANNEL>
+          Optional channel name for DecisionCard / UI grouping
+
+      --tag <TAGS>
+          Tags for cross-cutting classification (repeatable)
+
+      --payload <PAYLOAD>
+          JSON payload object (default: {})
+
+          [default: {}]
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus poll`
+
+```text
+Poll packets for a consumer group across one or more topics
+
+Usage: decknix bus poll [OPTIONS] --group <GROUP> --topic <TOPICS>
+
+Options:
+      --group <GROUP>
+          Consumer group name (tracks committed offsets per topic)
+
+      --topic <TOPICS>
+          Topic(s) to poll (repeatable)
+
+      --limit <LIMIT>
+          Maximum number of packets to return
+
+          [default: 50]
+
+      --commit
+          Commit the highest returned offset per topic immediately
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus history`
+
+```text
+Show ordered packet history for a mission / thread partition key
+
+Usage: decknix bus history [OPTIONS] <PARTITION_KEY>
+
+Arguments:
+  <PARTITION_KEY>
+          Mission / thread partition key
+
+Options:
+      --limit <LIMIT>
+          Maximum packets to return
+
+          [default: 100]
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus channels`
+
+```text
+Manage Discord-style channels / topics
+
+Usage: decknix bus channels [COMMAND]
+
+Commands:
+  list    List configured channels
+  create  Create or update a channel
+  delete  Delete a channel
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix bus channels list`
+
+```text
+List configured channels
+
+Usage: decknix bus channels list [OPTIONS]
+
+Options:
+      --json
+
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus channels create`
+
+```text
+Create or update a channel
+
+Usage: decknix bus channels create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          Channel name (e.g. incidents, pr-reviews, ships, pilot)
+
+Options:
+      --description <DESCRIPTION>
+          Human-readable description
+
+          [default: ""]
+
+      --tag <TAGS>
+          Tag filter attached to this channel (repeatable)
+
+      --pinned
+          Pin channel near the top of the rail
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus channels delete`
+
+```text
+Delete a channel
+
+Usage: decknix bus channels delete <NAME>
+
+Arguments:
+  <NAME>
+
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix bus decisions`
+
+```text
+List open DecisionCards sorted by priority (P0 -> P3)
+
+Usage: decknix bus decisions [OPTIONS]
+
+Options:
+      --channel <CHANNEL>
+          Filter to a single channel
+
+      --include-deferred
+          Include snoozed / deferred cards
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus answer`
+
+```text
+Answer a single DecisionCard immediately (emits a DecisionAnswer packet)
+
+Usage: decknix bus answer [OPTIONS] --choice <CHOICE> <CARD_ID>
+
+Arguments:
+  <CARD_ID>
+          DecisionCard ID to answer
+
+Options:
+      --choice <CHOICE>
+          Chosen option key (e.g. promote, approve, hold, 1)
+
+      --edit <EDIT>
+          Optional edited draft text (for Slack/PR/Jira replies)
+
+      --note <NOTE>
+          Optional operator note
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus defer`
+
+```text
+Defer / snooze a single DecisionCard without blocking other cards
+
+Usage: decknix bus defer [OPTIONS] <CARD_ID>
+
+Arguments:
+  <CARD_ID>
+          DecisionCard ID to snooze
+
+Options:
+      --until <UNTIL>
+          Duration (e.g. 30m, 2h, 1d)
+
+          [default: 2h]
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus export-summary`
+
+```text
+Export atomic ~/.config/decknix/hub/conductor-summary.json projection
+
+Usage: decknix bus export-summary [OPTIONS]
+
+Options:
+      --json
+          Output JSON to stdout as well
 
   -h, --help
           Print help

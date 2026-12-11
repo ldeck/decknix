@@ -63,6 +63,7 @@
 - [decknix CLI](./cli/overview.md)
 - [Core Commands](./cli/core-commands.md)
 - [Flake Inputs & Auto-Updating](./cli/flake-inputs.md)
+- [Agent Conductor EventBus](./cli/conductor-bus.md)
 - [Event Router & Specialised Lanes](./cli/event-router.md)
 - [Local LLM Distillation](./cli/local-llm.md)
 - [Agent Dispatch](./cli/agent-dispatch.md)

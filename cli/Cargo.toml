@@ -17,6 +17,7 @@ regex = "1.12.3"
 toml = "1.1.2"
 sha2 = "0.10"
 zstd = "0.13"
+rusqlite = "0.32"
 
 [dev-dependencies]
 tempfile = "3.27.0"

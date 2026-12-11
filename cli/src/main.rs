@@ -23,6 +23,7 @@ mod brew;
 mod router;
 mod llm;
 mod inputs;
+mod bus;
 mod secrets;
 
 // 1. Static Core Commands
@@ -134,6 +135,11 @@ enum Commands {
     Inputs {
         #[command(subcommand)]
         action: inputs::InputsAction,
+    },
+    /// Agent Conductor local EventBus (Kafka-shaped SQLite WAL topics, threads, channels & DecisionCards)
+    Bus {
+        #[command(subcommand)]
+        action: bus::BusAction,
     },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
@@ -1725,6 +1731,121 @@ impl std::fmt::Display for SwitchFailed {
 
 impl std::error::Error for SwitchFailed {}
 
+fn git_behind_upstream_count(repo: &Path) -> Option<usize> {
+    if !repo.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "rev-list", "--count", "HEAD..@{u}"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok()
+}
+
+/// Fast (<30ms) pre-switch freshness check over local git overrides and cached
+/// `flake-inputs.json` status for `~/.config/decknix`. Prompts interactively
+/// only when stdin is a TTY and drift is actually detected.
+fn check_pre_switch_freshness(config_dir: &Path, overrides: &[(String, PathBuf)]) -> anyhow::Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Ok(true);
+    }
+
+    let mut behind_overrides: Vec<(String, PathBuf, usize)> = Vec::new();
+    for (name, path) in overrides {
+        if let Some(n) = git_behind_upstream_count(path) {
+            if n > 0 {
+                behind_overrides.push((name.clone(), path.clone(), n));
+            }
+        }
+    }
+
+    let override_names: std::collections::HashSet<&str> =
+        overrides.iter().map(|(n, _)| n.as_str()).collect();
+    let mut behind_system: Vec<(String, String)> = Vec::new();
+    let feed_path = config_dir.join("hub/flake-inputs.json");
+    if let Ok(raw) = fs::read_to_string(&feed_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                for it in items {
+                    if it.get("flake").and_then(|x| x.as_str()) == Some("system")
+                        && it.get("state").and_then(|x| x.as_str()) == Some("behind")
+                    {
+                        if let Some(name) = it.get("name").and_then(|x| x.as_str()) {
+                            if !override_names.contains(name) {
+                                let detail = it
+                                    .get("commits_behind")
+                                    .and_then(|x| x.as_u64())
+                                    .map(|c| format!("+{} commits", c))
+                                    .unwrap_or_else(|| "update available".to_string());
+                                behind_system.push((name.to_string(), detail));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if behind_overrides.is_empty() && behind_system.is_empty() {
+        return Ok(true);
+    }
+
+    println!("⚠️  Upstream updates available before switch:");
+    for (name, path, n) in &behind_overrides {
+        println!(
+            "   override {:<12} {} commit(s) behind upstream ({})",
+            name,
+            n,
+            path.display()
+        );
+    }
+    for (name, detail) in &behind_system {
+        println!("   system   {:<12} {} (in ~/.config/decknix/flake.lock)", name, detail);
+    }
+
+    print!("Action: [p] pull --rebase overrides · [u] update ~/.config/decknix lock · [c] continue · [q] abort [c]: ");
+    let _ = std::io::stdout().flush();
+    let mut choice = String::new();
+    if std::io::stdin().read_line(&mut choice).is_err() {
+        return Ok(true);
+    }
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "q" | "quit" | "abort" => {
+            println!("Switch aborted.");
+            return Ok(false);
+        }
+        "p" | "pull" | "rebase" => {
+            for (name, path, _) in &behind_overrides {
+                println!("🔄 Pulling --rebase {} ({})...", name, path.display());
+                let st = Command::new("git")
+                    .args(["-C", &path.to_string_lossy(), "pull", "--rebase", "--autostash"])
+                    .status()?;
+                if !st.success() {
+                    anyhow::bail!("git pull --rebase failed in {}", path.display());
+                }
+            }
+        }
+        "u" | "update" => {
+            println!("🔄 Updating machine-local ~/.config/decknix/flake.lock...");
+            let st = Command::new("nix")
+                .args(["flake", "update"])
+                .current_dir(config_dir)
+                .status()?;
+            if !st.success() {
+                anyhow::bail!("nix flake update failed in {}", config_dir.display());
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
 /// Build and activate the system.  With CYCLING, the Emacs daemon is left
 /// to `--restart-emacs` (not restarted here even if its plist changed) and
 /// its status is not reported, since the cycle checks and restarts it.
@@ -1777,6 +1898,12 @@ fn run_switch(
         let path = resolve_path(raw_path, &context)?;
         overrides.push((name.clone(), path));
         sources.push(*src);
+    }
+
+    if !dry_run && !warm {
+        if !check_pre_switch_freshness(&config_dir, &overrides)? {
+            return Ok(emacs_cycle::SwitchOutcome::UpToDate);
+        }
     }
 
     let fingerprint = switch_inputs_fingerprint(&config_dir, &overrides);
@@ -2710,6 +2837,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Inputs { action }) => {
             let code = inputs::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Bus { action }) => {
+            let code = bus::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }

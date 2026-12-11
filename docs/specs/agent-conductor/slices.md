@@ -16,7 +16,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 1: Kafka-Shaped `EventBus` over SQLite WAL (`decknix`)
+## Slice 1: Kafka-Shaped `EventBus` over SQLite WAL (`decknix`) ✓
+
+- **Status:** **Completed** (`cli/src/bus.rs` implementing `EventBus` trait + `SqliteEventBus` over `~/.local/state/decknix/conductor/bus.db` with WAL, `busy_timeout = 5000`, idempotent `UNIQUE(topic, correlation_id)`, `packets`/`consumer_offsets`/`decisions`/`channels`/`pipelines` tables, `decknix bus publish|poll|history|channels|decisions|answer|defer|export-summary`, atomic `~/.config/decknix/hub/conductor-summary.json` export, Rust unit tests, and `docs/src/cli/conductor-bus.md`).
 **Goal:** Durable local topic/packet bus with Kafka semantics and zero extra daemons.
 - **Changes:**
   - `cli/src/bus.rs`: `EventBus` Rust trait + `SqliteEventBus` (`~/.local/state/decknix/conductor/bus.db`, WAL, `busy_timeout = 5000`, `BEGIN IMMEDIATE`).

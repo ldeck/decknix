@@ -40,8 +40,12 @@ decknix switch --override decknix=~/path/to/decknix --override my-org=~/Code/my-
 
 ### How It Works
 
-1. `cd ~/.config/decknix` and compute a fast (<20ms) fingerprint of local
-   config files plus each override's `HEAD` and dirty file mtimes.
+1. `cd ~/.config/decknix`, run a fast (<30ms) **pre-switch freshness check**
+   when interactive (warning if any local override is behind `origin/main` or
+   an un-overridden `~/.config/decknix` input is behind in
+   `flake-inputs.json`, offering `[p] pull --rebase`, `[u] update lock`,
+   `[c] continue`, or `[q] abort`), and compute a fingerprint of local config
+   files plus each override's `HEAD` and dirty file mtimes.
 2. **Warm cache check** (`~/.local/state/decknix/switch-warm.json`):
    - If the fingerprint matches and the cached output path equals
      `readlink /run/current-system` (and not `--force`), exits immediately as

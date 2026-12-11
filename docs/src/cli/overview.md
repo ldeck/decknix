@@ -26,6 +26,7 @@ The `decknix` CLI is a Rust binary that manages your system configuration, flake
 
 ### AI Orchestration & Local LLM
 - `decknix session` (alias `s`): find, create, resume, message, watch, spawn, and retire agent sessions
+- `decknix bus`: Kafka-shaped local SQLite WAL EventBus for Agent Conductor topics, channels, threads, and DecisionCards (`publish`, `poll`, `history`, `channels`, `decisions`, `answer`, `defer`, `export-summary`)
 - `decknix router`: model-free event router for role-specialised lanes (`status`, `tick`, `summary`, `ack`, `acks`, `daemon`)
 - `decknix llm`: Apple Silicon MLX LoRA distillation, corpus harvesting, serving, and shadow evaluation (`harvest`, `train`, `serve`, `shadow-eval`, `status`)
 
@@ -37,6 +38,7 @@ The `decknix` CLI is a Rust binary that manages your system configuration, flake
 
 - [Core Commands](./core-commands.md): `switch`, `update`, `wt`, `repos`, `hub`, `secrets`, `login`, `install`/`adopt`/`uninstall`, `doctor`, `brew`, `pull-local-changes`
 - [Flake Inputs & Auto-Updating](./flake-inputs.md): `decknix inputs status | update` and LaunchAgent policies
+- [Agent Conductor EventBus](./conductor-bus.md): `decknix bus` SQLite WAL topics, channels, and DecisionCards
 - [Event Router & Specialised Lanes](./event-router.md): `decknix router` and `pipeline.json`
 - [Local LLM Distillation](./local-llm.md): `decknix llm` and Apple Silicon MLX serving
 - [Session Messaging](./session-messaging.md) & [Agent Dispatch](./agent-dispatch.md): inter-session coordination

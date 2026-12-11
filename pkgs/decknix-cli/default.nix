@@ -1,4 +1,4 @@
-{ lib, rustPlatform, pkg-config, zstd, git, ... }:
+{ lib, rustPlatform, pkg-config, zstd, sqlite, git, ... }:
 
 let
   manifest = (lib.importTOML ../../cli/Cargo.toml).package;
@@ -13,10 +13,10 @@ rustPlatform.buildRustPackage {
 
   # This hash locks dependencies.
   # Set to lib.fakeHash initially; Nix will error and give you the real one.
-  cargoHash = "sha256-diW/1vnwlt1C3re57EXr+o9ypmcP/8tAar+tDUYLE+M=";
+  cargoHash = "sha256-UMtgsbLU2tgwebPvKXhkdefnSAy1Ts+C+OgCUDWL2f0=";
 
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ zstd ];
+  buildInputs = [ zstd sqlite ];
 
   # Tests require git for classify_drift_covers_all_branches
   nativeCheckInputs = [ git ];

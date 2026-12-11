@@ -1,0 +1,1227 @@
+//! Agent Conductor Slice 1: Kafka-shaped local EventBus backed by SQLite WAL.
+//!
+//! Stores immutable, offset-ordered, typed packets (`Directive`, `Progress`,
+//! `DecisionCard`, `DecisionAnswer`, `Artifact`) in
+//! `~/.local/state/decknix/conductor/bus.db` and writes an atomic projection
+//! `~/.config/decknix/hub/conductor-summary.json` so Emacs `*Conductor*` and
+//! `*Agent Sidebar*` paint with zero subprocesses.
+
+use anyhow::{anyhow, Context, Result};
+use clap::{Args, Subcommand};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ── CLI Definition ──────────────────────────────────────────────────────────
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BusAction {
+    /// Publish a typed packet onto a topic (idempotent when --correlation-id is set)
+    Publish(PublishArgs),
+    /// Poll packets for a consumer group across one or more topics
+    Poll(PollArgs),
+    /// Show ordered packet history for a mission / thread partition key
+    History(HistoryArgs),
+    /// Manage Discord-style channels / topics
+    Channels {
+        #[command(subcommand)]
+        action: Option<ChannelAction>,
+    },
+    /// List open DecisionCards sorted by priority (P0 -> P3)
+    Decisions(DecisionsArgs),
+    /// Answer a single DecisionCard immediately (emits a DecisionAnswer packet)
+    Answer(AnswerArgs),
+    /// Defer / snooze a single DecisionCard without blocking other cards
+    Defer(DeferArgs),
+    /// Export atomic ~/.config/decknix/hub/conductor-summary.json projection
+    ExportSummary(ExportSummaryArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ChannelAction {
+    /// List configured channels
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a channel
+    Create(ChannelCreateArgs),
+    /// Delete a channel
+    Delete {
+        name: String,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ChannelCreateArgs {
+    /// Channel name (e.g. incidents, pr-reviews, ships, pilot)
+    pub name: String,
+
+    /// Human-readable description
+    #[arg(long, default_value = "")]
+    pub description: String,
+
+    /// Tag filter attached to this channel (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+
+    /// Pin channel near the top of the rail
+    #[arg(long)]
+    pub pinned: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PublishArgs {
+    /// Topic name (e.g. decisions, directives, progress, artifacts)
+    #[arg(long)]
+    pub topic: String,
+
+    /// Partition key identifying the mission / thread (e.g. ORG-123, acme/widgets#42)
+    #[arg(long)]
+    pub key: String,
+
+    /// Packet kind: directive | progress | decision | answer | artifact
+    #[arg(long, default_value = "directive")]
+    pub kind: String,
+
+    /// Optional parent packet ID (for threading corrections, updates, or answers)
+    #[arg(long)]
+    pub parent: Option<String>,
+
+    /// Optional idempotency correlation key (unique per topic)
+    #[arg(long)]
+    pub correlation_id: Option<String>,
+
+    /// Priority tier: 0 (P0 Urgent) .. 3 (P3 Maintenance)
+    #[arg(long, default_value_t = 2)]
+    pub priority: i32,
+
+    /// Optional channel name for DecisionCard / UI grouping
+    #[arg(long)]
+    pub channel: Option<String>,
+
+    /// Tags for cross-cutting classification (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+
+    /// JSON payload object (default: {})
+    #[arg(long, default_value = "{}")]
+    pub payload: String,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PollArgs {
+    /// Consumer group name (tracks committed offsets per topic)
+    #[arg(long)]
+    pub group: String,
+
+    /// Topic(s) to poll (repeatable)
+    #[arg(long = "topic", required = true)]
+    pub topics: Vec<String>,
+
+    /// Maximum number of packets to return
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Commit the highest returned offset per topic immediately
+    #[arg(long)]
+    pub commit: bool,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct HistoryArgs {
+    /// Mission / thread partition key
+    pub partition_key: String,
+
+    /// Maximum packets to return
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DecisionsArgs {
+    /// Filter to a single channel
+    #[arg(long)]
+    pub channel: Option<String>,
+
+    /// Include snoozed / deferred cards
+    #[arg(long)]
+    pub include_deferred: bool,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct AnswerArgs {
+    /// DecisionCard ID to answer
+    pub card_id: String,
+
+    /// Chosen option key (e.g. promote, approve, hold, 1)
+    #[arg(long)]
+    pub choice: String,
+
+    /// Optional edited draft text (for Slack/PR/Jira replies)
+    #[arg(long)]
+    pub edit: Option<String>,
+
+    /// Optional operator note
+    #[arg(long)]
+    pub note: Option<String>,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DeferArgs {
+    /// DecisionCard ID to snooze
+    pub card_id: String,
+
+    /// Duration (e.g. 30m, 2h, 1d)
+    #[arg(long, default_value = "2h")]
+    pub until: String,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExportSummaryArgs {
+    /// Output JSON to stdout as well
+    #[arg(long)]
+    pub json: bool,
+}
+
+// ── Domain Types & EventBus Trait ───────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewPacket {
+    pub topic: String,
+    pub partition_key: String,
+    pub parent_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub kind: String,
+    pub schema_version: i32,
+    pub priority: i32,
+    pub channel: Option<String>,
+    pub tags: Vec<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketRecord {
+    pub offset: i64,
+    pub id: String,
+    pub topic: String,
+    pub partition_key: String,
+    pub parent_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub kind: String,
+    pub schema_version: i32,
+    pub priority: i32,
+    pub tags: Vec<String>,
+    pub payload: Value,
+    pub created_at: i64,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub card_id: String,
+    pub packet_offset: i64,
+    pub mission_id: String,
+    pub channel: String,
+    pub priority: i32,
+    pub status: String,
+    pub snoozed_until: Option<i64>,
+    pub created_at: i64,
+    pub answered_at: Option<i64>,
+    pub title: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelRecord {
+    pub name: String,
+    pub description: String,
+    pub filter_tags: Vec<String>,
+    pub pinned: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelSummary {
+    pub name: String,
+    pub description: String,
+    pub pinned: bool,
+    pub open_decisions: usize,
+    pub p0_count: usize,
+    pub p1_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConductorSummary {
+    pub version: u32,
+    pub updated: String,
+    pub open_decisions: usize,
+    pub p0_count: usize,
+    pub p1_count: usize,
+    pub channels: Vec<ChannelSummary>,
+    pub decisions: Vec<DecisionRecord>,
+}
+
+/// Kafka-shaped EventBus contract. Backed locally by `SqliteEventBus`;
+/// cloud Kafka / Redpanda / PubSub adapters implement this same trait.
+pub trait EventBus: Send + Sync {
+    fn publish(&self, packet: NewPacket) -> Result<PacketRecord>;
+    fn poll(&self, consumer_group: &str, topics: &[String], limit: usize) -> Result<Vec<PacketRecord>>;
+    fn commit_offset(&self, consumer_group: &str, topic: &str, offset: i64) -> Result<()>;
+    fn thread_history(&self, partition_key: &str, limit: usize) -> Result<Vec<PacketRecord>>;
+    fn open_decisions(&self, channel: Option<&str>, include_deferred: bool, now: i64) -> Result<Vec<DecisionRecord>>;
+    fn answer_decision(&self, card_id: &str, choice: &str, edited_text: Option<&str>, note: Option<&str>) -> Result<(DecisionRecord, PacketRecord)>;
+    fn defer_decision(&self, card_id: &str, until_epoch: i64) -> Result<DecisionRecord>;
+    fn list_channels(&self) -> Result<Vec<ChannelRecord>>;
+    fn upsert_channel(&self, name: &str, description: &str, filter_tags: &[String], pinned: bool) -> Result<ChannelRecord>;
+    fn delete_channel(&self, name: &str) -> Result<bool>;
+}
+
+// ── SQLite WAL Implementation ───────────────────────────────────────────────
+
+pub struct SqliteEventBus {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteEventBus {
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating conductor db dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("opening SQLite bus at {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS packets (
+                offset         INTEGER PRIMARY KEY AUTOINCREMENT,
+                id             TEXT NOT NULL UNIQUE,
+                topic          TEXT NOT NULL,
+                partition_key  TEXT NOT NULL,
+                parent_id      TEXT,
+                correlation_id TEXT,
+                kind           TEXT NOT NULL,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                priority       INTEGER NOT NULL DEFAULT 2,
+                tags_json      TEXT NOT NULL DEFAULT '[]',
+                payload_json   TEXT NOT NULL DEFAULT '{}',
+                created_at     INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_packets_topic_offset ON packets(topic, offset);
+            CREATE INDEX IF NOT EXISTS idx_packets_partition ON packets(partition_key, offset);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_packets_topic_corr
+                ON packets(topic, correlation_id) WHERE correlation_id IS NOT NULL;
+
+            CREATE TABLE IF NOT EXISTS consumer_offsets (
+                consumer_group TEXT NOT NULL,
+                topic          TEXT NOT NULL,
+                last_offset    INTEGER NOT NULL,
+                updated_at     INTEGER NOT NULL,
+                PRIMARY KEY (consumer_group, topic)
+            );
+
+            CREATE TABLE IF NOT EXISTS decisions (
+                card_id        TEXT PRIMARY KEY,
+                packet_offset  INTEGER NOT NULL,
+                mission_id     TEXT NOT NULL,
+                channel        TEXT NOT NULL,
+                priority       INTEGER NOT NULL DEFAULT 2,
+                status         TEXT NOT NULL DEFAULT 'open',
+                snoozed_until  INTEGER,
+                created_at     INTEGER NOT NULL,
+                answered_at    INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_decisions_status_prio
+                ON decisions(status, priority, created_at);
+
+            CREATE TABLE IF NOT EXISTS channels (
+                name             TEXT PRIMARY KEY,
+                description      TEXT NOT NULL DEFAULT '',
+                filter_tags_json TEXT NOT NULL DEFAULT '[]',
+                pinned           INTEGER NOT NULL DEFAULT 0,
+                created_at       INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pipelines (
+                mission_id          TEXT PRIMARY KEY,
+                template            TEXT NOT NULL,
+                state               TEXT NOT NULL,
+                dag_json            TEXT NOT NULL DEFAULT '{}',
+                current_phases_json TEXT NOT NULL DEFAULT '[]',
+                updated_at          INTEGER NOT NULL
+            );
+            ",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn build_summary(&self, now: i64) -> Result<ConductorSummary> {
+        let channels = self.list_channels()?;
+        let decisions = self.open_decisions(None, false, now)?;
+        let mut p0 = 0usize;
+        let mut p1 = 0usize;
+        let mut by_ch: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        for d in &decisions {
+            if d.priority == 0 {
+                p0 += 1;
+            } else if d.priority == 1 {
+                p1 += 1;
+            }
+            let entry = by_ch.entry(d.channel.clone()).or_insert((0, 0, 0));
+            entry.0 += 1;
+            if d.priority == 0 {
+                entry.1 += 1;
+            } else if d.priority == 1 {
+                entry.2 += 1;
+            }
+        }
+        let mut ch_summaries = Vec::new();
+        let mut seen_ch = std::collections::HashSet::new();
+        for ch in channels {
+            let (open_n, c_p0, c_p1) = by_ch.get(&ch.name).copied().unwrap_or((0, 0, 0));
+            seen_ch.insert(ch.name.clone());
+            ch_summaries.push(ChannelSummary {
+                name: ch.name,
+                description: ch.description,
+                pinned: ch.pinned,
+                open_decisions: open_n,
+                p0_count: c_p0,
+                p1_count: c_p1,
+            });
+        }
+        for (name, (open_n, c_p0, c_p1)) in by_ch {
+            if !seen_ch.contains(&name) {
+                ch_summaries.push(ChannelSummary {
+                    name,
+                    description: String::new(),
+                    pinned: false,
+                    open_decisions: open_n,
+                    p0_count: c_p0,
+                    p1_count: c_p1,
+                });
+            }
+        }
+        Ok(ConductorSummary {
+            version: 1,
+            updated: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            open_decisions: decisions.len(),
+            p0_count: p0,
+            p1_count: p1,
+            channels: ch_summaries,
+            decisions,
+        })
+    }
+
+    pub fn export_summary(&self, hub_dir: &Path, now: i64) -> Result<(PathBuf, ConductorSummary)> {
+        fs::create_dir_all(hub_dir)?;
+        let summary = self.build_summary(now)?;
+        let dest = hub_dir.join("conductor-summary.json");
+        let tmp = hub_dir.join(format!(".conductor-summary.json.tmp.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_string_pretty(&summary)?)?;
+        fs::rename(&tmp, &dest)?;
+        Ok((dest, summary))
+    }
+}
+
+fn row_to_packet(row: &rusqlite::Row<'_>) -> rusqlite::Result<PacketRecord> {
+    let tags_raw: String = row.get(9)?;
+    let payload_raw: String = row.get(10)?;
+    Ok(PacketRecord {
+        offset: row.get(0)?,
+        id: row.get(1)?,
+        topic: row.get(2)?,
+        partition_key: row.get(3)?,
+        parent_id: row.get(4)?,
+        correlation_id: row.get(5)?,
+        kind: row.get(6)?,
+        schema_version: row.get(7)?,
+        priority: row.get(8)?,
+        tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+        payload: serde_json::from_str(&payload_raw).unwrap_or(Value::Null),
+        created_at: row.get(11)?,
+        deduplicated: false,
+    })
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn generate_packet_id(topic: &str, key: &str, now_ns: u128) -> String {
+    let mut h = Sha256::new();
+    h.update(topic.as_bytes());
+    h.update(b":");
+    h.update(key.as_bytes());
+    h.update(b":");
+    h.update(now_ns.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let digest = h.finalize();
+    format!(
+        "pkt_{}",
+        digest[..8]
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>()
+    )
+}
+
+impl EventBus for SqliteEventBus {
+    fn publish(&self, packet: NewPacket) -> Result<PacketRecord> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let now = now_epoch();
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        if let Some(ref cid) = packet.correlation_id {
+            let existing: Option<PacketRecord> = conn
+                .query_row(
+                    "SELECT offset, id, topic, partition_key, parent_id, correlation_id, kind,
+                            schema_version, priority, tags_json, payload_json, created_at
+                     FROM packets WHERE topic = ?1 AND correlation_id = ?2",
+                    params![packet.topic, cid],
+                    row_to_packet,
+                )
+                .optional()?;
+            if let Some(mut rec) = existing {
+                rec.deduplicated = true;
+                return Ok(rec);
+            }
+        }
+
+        let id = generate_packet_id(&packet.topic, &packet.partition_key, now_ns);
+        let tags_json = serde_json::to_string(&packet.tags)?;
+        let payload_json = serde_json::to_string(&packet.payload)?;
+        let prio = packet.priority.clamp(0, 3);
+
+        conn.execute(
+            "INSERT INTO packets (id, topic, partition_key, parent_id, correlation_id, kind,
+                                  schema_version, priority, tags_json, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                packet.topic,
+                packet.partition_key,
+                packet.parent_id,
+                packet.correlation_id,
+                packet.kind,
+                packet.schema_version,
+                prio,
+                tags_json,
+                payload_json,
+                now
+            ],
+        )?;
+        let offset = conn.last_insert_rowid();
+
+        if packet.kind.eq_ignore_ascii_case("decision") {
+            let ch = packet
+                .channel
+                .clone()
+                .or_else(|| {
+                    packet
+                        .payload
+                        .get("channel")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| packet.topic.clone());
+            conn.execute(
+                "INSERT INTO decisions (card_id, packet_offset, mission_id, channel, priority, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                params![id, offset, packet.partition_key, ch, prio, now],
+            )?;
+        }
+
+        Ok(PacketRecord {
+            offset,
+            id,
+            topic: packet.topic,
+            partition_key: packet.partition_key,
+            parent_id: packet.parent_id,
+            correlation_id: packet.correlation_id,
+            kind: packet.kind,
+            schema_version: packet.schema_version,
+            priority: prio,
+            tags: packet.tags,
+            payload: packet.payload,
+            created_at: now,
+            deduplicated: false,
+        })
+    }
+
+    fn poll(&self, consumer_group: &str, topics: &[String], limit: usize) -> Result<Vec<PacketRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let mut results = Vec::new();
+        for topic in topics {
+            let last_offset: i64 = conn
+                .query_row(
+                    "SELECT last_offset FROM consumer_offsets WHERE consumer_group = ?1 AND topic = ?2",
+                    params![consumer_group, topic],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let mut stmt = conn.prepare(
+                "SELECT offset, id, topic, partition_key, parent_id, correlation_id, kind,
+                        schema_version, priority, tags_json, payload_json, created_at
+                 FROM packets
+                 WHERE topic = ?1 AND offset > ?2
+                 ORDER BY offset ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![topic, last_offset, limit as i64], row_to_packet)?;
+            for r in rows {
+                results.push(r?);
+            }
+        }
+        results.sort_by_key(|p| p.offset);
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    fn commit_offset(&self, consumer_group: &str, topic: &str, offset: i64) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let now = now_epoch();
+        conn.execute(
+            "INSERT INTO consumer_offsets (consumer_group, topic, last_offset, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(consumer_group, topic) DO UPDATE SET
+               last_offset = MAX(consumer_offsets.last_offset, excluded.last_offset),
+               updated_at = excluded.updated_at",
+            params![consumer_group, topic, offset, now],
+        )?;
+        Ok(())
+    }
+
+    fn thread_history(&self, partition_key: &str, limit: usize) -> Result<Vec<PacketRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT offset, id, topic, partition_key, parent_id, correlation_id, kind,
+                    schema_version, priority, tags_json, payload_json, created_at
+             FROM packets
+             WHERE partition_key = ?1
+             ORDER BY offset ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![partition_key, limit as i64], row_to_packet)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn open_decisions(
+        &self,
+        channel: Option<&str>,
+        include_deferred: bool,
+        now: i64,
+    ) -> Result<Vec<DecisionRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT d.card_id, d.packet_offset, d.mission_id, d.channel, d.priority,
+                    d.status, d.snoozed_until, d.created_at, d.answered_at, p.payload_json
+             FROM decisions d
+             JOIN packets p ON p.offset = d.packet_offset
+             WHERE (d.status = 'open' OR (?1 = 1 AND d.status = 'deferred') OR (d.status = 'deferred' AND d.snoozed_until IS NOT NULL AND d.snoozed_until <= ?2))
+               AND (?3 IS NULL OR d.channel = ?3)
+             ORDER BY d.priority ASC, d.created_at ASC",
+        )?;
+        let inc = if include_deferred { 1i32 } else { 0i32 };
+        let rows = stmt.query_map(params![inc, now, channel], |r| {
+            let payload_raw: String = r.get(9)?;
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled decision)")
+                .to_string();
+            Ok(DecisionRecord {
+                card_id: r.get(0)?,
+                packet_offset: r.get(1)?,
+                mission_id: r.get(2)?,
+                channel: r.get(3)?,
+                priority: r.get(4)?,
+                status: r.get(5)?,
+                snoozed_until: r.get(6)?,
+                created_at: r.get(7)?,
+                answered_at: r.get(8)?,
+                title,
+                payload,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn answer_decision(
+        &self,
+        card_id: &str,
+        choice: &str,
+        edited_text: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<(DecisionRecord, PacketRecord)> {
+        let now = now_epoch();
+        let (mission_id, channel, priority, packet_offset, created_at, payload) = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+            let row: Option<(String, String, i32, i64, i64, String)> = conn
+                .query_row(
+                    "SELECT d.mission_id, d.channel, d.priority, d.packet_offset, d.created_at, p.payload_json
+                     FROM decisions d
+                     JOIN packets p ON p.offset = d.packet_offset
+                     WHERE d.card_id = ?1",
+                    params![card_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            let Some((m, ch, pr, po, ca, pj)) = row else {
+                anyhow::bail!("decision card '{}' not found", card_id);
+            };
+            conn.execute(
+                "UPDATE decisions SET status = 'answered', answered_at = ?1, snoozed_until = NULL WHERE card_id = ?2",
+                params![now, card_id],
+            )?;
+            let payload: Value = serde_json::from_str(&pj).unwrap_or(Value::Null);
+            (m, ch, pr, po, ca, payload)
+        };
+
+        let answer_packet = self.publish(NewPacket {
+            topic: "decisions.answers".to_string(),
+            partition_key: mission_id.clone(),
+            parent_id: Some(card_id.to_string()),
+            correlation_id: Some(format!("answer:{}:{}", card_id, now)),
+            kind: "answer".to_string(),
+            schema_version: 1,
+            priority,
+            channel: Some(channel.clone()),
+            tags: vec!["decision-answer".to_string()],
+            payload: json!({
+                "card_id": card_id,
+                "choice": choice,
+                "edited_text": edited_text,
+                "note": note,
+            }),
+        })?;
+
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled decision)")
+            .to_string();
+        let decision = DecisionRecord {
+            card_id: card_id.to_string(),
+            packet_offset,
+            mission_id,
+            channel,
+            priority,
+            status: "answered".to_string(),
+            snoozed_until: None,
+            created_at,
+            answered_at: Some(now),
+            title,
+            payload,
+        };
+        Ok((decision, answer_packet))
+    }
+
+    fn defer_decision(&self, card_id: &str, until_epoch: i64) -> Result<DecisionRecord> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let updated = conn.execute(
+            "UPDATE decisions SET status = 'deferred', snoozed_until = ?1 WHERE card_id = ?2",
+            params![until_epoch, card_id],
+        )?;
+        if updated == 0 {
+            anyhow::bail!("decision card '{}' not found", card_id);
+        }
+        let rec = conn.query_row(
+            "SELECT d.card_id, d.packet_offset, d.mission_id, d.channel, d.priority,
+                    d.status, d.snoozed_until, d.created_at, d.answered_at, p.payload_json
+             FROM decisions d
+             JOIN packets p ON p.offset = d.packet_offset
+             WHERE d.card_id = ?1",
+            params![card_id],
+            |r| {
+                let pj: String = r.get(9)?;
+                let payload: Value = serde_json::from_str(&pj).unwrap_or(Value::Null);
+                let title = payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(untitled decision)")
+                    .to_string();
+                Ok(DecisionRecord {
+                    card_id: r.get(0)?,
+                    packet_offset: r.get(1)?,
+                    mission_id: r.get(2)?,
+                    channel: r.get(3)?,
+                    priority: r.get(4)?,
+                    status: r.get(5)?,
+                    snoozed_until: r.get(6)?,
+                    created_at: r.get(7)?,
+                    answered_at: r.get(8)?,
+                    title,
+                    payload,
+                })
+            },
+        )?;
+        Ok(rec)
+    }
+
+    fn list_channels(&self) -> Result<Vec<ChannelRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT name, description, filter_tags_json, pinned, created_at
+             FROM channels
+             ORDER BY pinned DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tags_raw: String = r.get(2)?;
+            let pinned_int: i32 = r.get(3)?;
+            Ok(ChannelRecord {
+                name: r.get(0)?,
+                description: r.get(1)?,
+                filter_tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                pinned: pinned_int != 0,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn upsert_channel(
+        &self,
+        name: &str,
+        description: &str,
+        filter_tags: &[String],
+        pinned: bool,
+    ) -> Result<ChannelRecord> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let now = now_epoch();
+        let clean_name = name.trim().trim_start_matches('#').to_string();
+        if clean_name.is_empty() {
+            anyhow::bail!("channel name cannot be empty");
+        }
+        let tags_json = serde_json::to_string(filter_tags)?;
+        let pinned_i = if pinned { 1 } else { 0 };
+        conn.execute(
+            "INSERT INTO channels (name, description, filter_tags_json, pinned, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+               description = excluded.description,
+               filter_tags_json = excluded.filter_tags_json,
+               pinned = excluded.pinned",
+            params![clean_name, description, tags_json, pinned_i, now],
+        )?;
+        Ok(ChannelRecord {
+            name: clean_name,
+            description: description.to_string(),
+            filter_tags: filter_tags.to_vec(),
+            pinned,
+            created_at: now,
+        })
+    }
+
+    fn delete_channel(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let clean = name.trim().trim_start_matches('#');
+        let n = conn.execute("DELETE FROM channels WHERE name = ?1", params![clean])?;
+        Ok(n > 0)
+    }
+}
+
+// ── CLI Runner ──────────────────────────────────────────────────────────────
+
+pub fn default_bus_paths() -> (PathBuf, PathBuf) {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let db_path = std::env::var("DECKNIX_BUS_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(".local/state/decknix/conductor/bus.db"));
+    let hub_dir = home.join(".config/decknix/hub");
+    (db_path, hub_dir)
+}
+
+fn parse_duration_secs(spec: &str) -> Result<i64> {
+    let s = spec.trim().to_ascii_lowercase();
+    if let Some(m) = s.strip_suffix('m') {
+        return Ok(m.parse::<i64>()? * 60);
+    }
+    if let Some(h) = s.strip_suffix('h') {
+        return Ok(h.parse::<i64>()? * 3600);
+    }
+    if let Some(d) = s.strip_suffix('d') {
+        return Ok(d.parse::<i64>()? * 86400);
+    }
+    Ok(s.parse::<i64>()?)
+}
+
+pub fn run(action: BusAction) -> Result<i32> {
+    let (db_path, hub_dir) = default_bus_paths();
+    let bus = SqliteEventBus::open(&db_path)?;
+    let now = now_epoch();
+
+    match action {
+        BusAction::Publish(args) => {
+            let payload: Value = serde_json::from_str(&args.payload)
+                .with_context(|| format!("invalid JSON payload: {}", args.payload))?;
+            let rec = bus.publish(NewPacket {
+                topic: args.topic,
+                partition_key: args.key,
+                parent_id: args.parent,
+                correlation_id: args.correlation_id,
+                kind: args.kind,
+                schema_version: 1,
+                priority: args.priority,
+                channel: args.channel,
+                tags: args.tags,
+                payload,
+            })?;
+            let _ = bus.export_summary(&hub_dir, now);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            } else if rec.deduplicated {
+                println!(
+                    "Deduplicated packet {} (offset {}, topic={}, key={})",
+                    rec.id, rec.offset, rec.topic, rec.partition_key
+                );
+            } else {
+                println!(
+                    "Published {} (offset {}, topic={}, key={}, kind={}, P{})",
+                    rec.id, rec.offset, rec.topic, rec.partition_key, rec.kind, rec.priority
+                );
+            }
+            Ok(0)
+        }
+        BusAction::Poll(args) => {
+            let packets = bus.poll(&args.group, &args.topics, args.limit)?;
+            if args.commit {
+                let mut max_by_topic: BTreeMap<&str, i64> = BTreeMap::new();
+                for p in &packets {
+                    let e = max_by_topic.entry(p.topic.as_str()).or_insert(0);
+                    if p.offset > *e {
+                        *e = p.offset;
+                    }
+                }
+                for (topic, off) in max_by_topic {
+                    bus.commit_offset(&args.group, topic, off)?;
+                }
+            }
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&packets)?);
+            } else if packets.is_empty() {
+                println!("No new packets for group '{}'.", args.group);
+            } else {
+                for p in &packets {
+                    println!(
+                        "  [{}] {}  topic={}  key={}  kind={}  P{}",
+                        p.offset, p.id, p.topic, p.partition_key, p.kind, p.priority
+                    );
+                }
+            }
+            Ok(0)
+        }
+        BusAction::History(args) => {
+            let packets = bus.thread_history(&args.partition_key, args.limit)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&packets)?);
+            } else if packets.is_empty() {
+                println!("No packets found for '{}'.", args.partition_key);
+            } else {
+                println!("Thread history: {} ({} packet(s))", args.partition_key, packets.len());
+                for p in &packets {
+                    println!(
+                        "  [{}] {}  kind={:<9} topic={:<18} parent={}",
+                        p.offset,
+                        p.id,
+                        p.kind,
+                        p.topic,
+                        p.parent_id.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        BusAction::Channels { action } => match action.unwrap_or(ChannelAction::List { json: false }) {
+            ChannelAction::List { json } => {
+                let chs = bus.list_channels()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&chs)?);
+                } else if chs.is_empty() {
+                    println!("No channels configured yet (create with: decknix bus channels create <name>).");
+                } else {
+                    for c in &chs {
+                        let pin = if c.pinned { "★ " } else { "  " };
+                        println!("{}#{:<16} {}", pin, c.name, c.description);
+                    }
+                }
+                Ok(0)
+            }
+            ChannelAction::Create(args) => {
+                let rec = bus.upsert_channel(&args.name, &args.description, &args.tags, args.pinned)?;
+                let _ = bus.export_summary(&hub_dir, now);
+                println!("Saved channel #{}", rec.name);
+                Ok(0)
+            }
+            ChannelAction::Delete { name } => {
+                if bus.delete_channel(&name)? {
+                    let _ = bus.export_summary(&hub_dir, now);
+                    println!("Deleted channel #{}", name.trim_start_matches('#'));
+                } else {
+                    println!("Channel #{} not found.", name.trim_start_matches('#'));
+                }
+                Ok(0)
+            }
+        },
+        BusAction::Decisions(args) => {
+            let decisions = bus.open_decisions(args.channel.as_deref(), args.include_deferred, now)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&decisions)?);
+            } else if decisions.is_empty() {
+                println!("No open decisions.");
+            } else {
+                for d in &decisions {
+                    println!(
+                        "  [P{}] {:<14} #{:<12} {:<18} {}",
+                        d.priority, d.card_id, d.channel, d.mission_id, d.title
+                    );
+                }
+            }
+            Ok(0)
+        }
+        BusAction::Answer(args) => {
+            let (dec, ans) = bus.answer_decision(
+                &args.card_id,
+                &args.choice,
+                args.edit.as_deref(),
+                args.note.as_deref(),
+            )?;
+            let _ = bus.export_summary(&hub_dir, now);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&json!({"decision": dec, "answer_packet": ans}))?);
+            } else {
+                println!(
+                    "Answered {} -> choice='{}' (emitted {} on decisions.answers)",
+                    dec.card_id, args.choice, ans.id
+                );
+            }
+            Ok(0)
+        }
+        BusAction::Defer(args) => {
+            let secs = parse_duration_secs(&args.until)?;
+            let dec = bus.defer_decision(&args.card_id, now + secs)?;
+            let _ = bus.export_summary(&hub_dir, now);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&dec)?);
+            } else {
+                println!("Deferred {} for {} (status={}).", dec.card_id, args.until, dec.status);
+            }
+            Ok(0)
+        }
+        BusAction::ExportSummary(args) => {
+            let (path, summary) = bus.export_summary(&hub_dir, now)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Wrote {} ({} open decisions: P0={}, P1={})",
+                    path.display(),
+                    summary.open_decisions,
+                    summary.p0_count,
+                    summary.p1_count
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn bus_publish_poll_commit_and_idempotency() {
+        let tmp = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+
+        let p1 = bus
+            .publish(NewPacket {
+                topic: "directives".into(),
+                partition_key: "ORG-101".into(),
+                parent_id: None,
+                correlation_id: Some("corr-1".into()),
+                kind: "directive".into(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some("pilot".into()),
+                tags: vec!["pilot".into()],
+                payload: json!({"text": "run checks"}),
+            })
+            .unwrap();
+        assert!(!p1.deduplicated);
+
+        // Duplicate correlation_id on same topic returns existing packet cleanly
+        let dup = bus
+            .publish(NewPacket {
+                topic: "directives".into(),
+                partition_key: "ORG-101".into(),
+                parent_id: None,
+                correlation_id: Some("corr-1".into()),
+                kind: "directive".into(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some("pilot".into()),
+                tags: vec![],
+                payload: json!({"text": "duplicate"}),
+            })
+            .unwrap();
+        assert!(dup.deduplicated);
+        assert_eq!(dup.id, p1.id);
+        assert_eq!(dup.offset, p1.offset);
+
+        // Second packet threaded to p1
+        let p2 = bus
+            .publish(NewPacket {
+                topic: "directives".into(),
+                partition_key: "ORG-101".into(),
+                parent_id: Some(p1.id.clone()),
+                correlation_id: None,
+                kind: "progress".into(),
+                schema_version: 1,
+                priority: 2,
+                channel: None,
+                tags: vec![],
+                payload: json!({"step": "ci-green"}),
+            })
+            .unwrap();
+        assert_eq!(p2.parent_id.as_deref(), Some(p1.id.as_str()));
+
+        // Independent consumer groups track independent offsets
+        let g1 = bus.poll("worker-a", &["directives".into()], 10).unwrap();
+        assert_eq!(g1.len(), 2);
+        bus.commit_offset("worker-a", "directives", g1[0].offset).unwrap();
+        let g1_next = bus.poll("worker-a", &["directives".into()], 10).unwrap();
+        assert_eq!(g1_next.len(), 1);
+        assert_eq!(g1_next[0].id, p2.id);
+
+        let g2 = bus.poll("worker-b", &["directives".into()], 10).unwrap();
+        assert_eq!(g2.len(), 2);
+
+        let hist = bus.thread_history("ORG-101", 20).unwrap();
+        assert_eq!(hist.len(), 2);
+    }
+
+    #[test]
+    fn decision_card_lifecycle_and_atomic_summary_export() {
+        let tmp = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+        bus.upsert_channel("ships", "Release promotions", &["kargo".into()], true)
+            .unwrap();
+        bus.upsert_channel("incidents", "Production alerts", &["p0".into()], true)
+            .unwrap();
+
+        let p3 = bus
+            .publish(NewPacket {
+                topic: "decisions".into(),
+                partition_key: "acme/widgets#99".into(),
+                parent_id: None,
+                correlation_id: Some("dep-99".into()),
+                kind: "decision".into(),
+                schema_version: 1,
+                priority: 3,
+                channel: Some("ships".into()),
+                tags: vec![],
+                payload: json!({"title": "Dependabot bump #99"}),
+            })
+            .unwrap();
+        let p0 = bus
+            .publish(NewPacket {
+                topic: "decisions".into(),
+                partition_key: "INC-7".into(),
+                parent_id: None,
+                correlation_id: Some("inc-7".into()),
+                kind: "decision".into(),
+                schema_version: 1,
+                priority: 0,
+                channel: Some("incidents".into()),
+                tags: vec![],
+                payload: json!({"title": "Approve PAM break-glass"}),
+            })
+            .unwrap();
+
+        let now = now_epoch();
+        let open = bus.open_decisions(None, false, now).unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[0].card_id, p0.id); // P0 sorts ahead of P3
+        assert_eq!(open[1].card_id, p3.id);
+
+        // Deferring P3 hides it without affecting P0
+        bus.defer_decision(&p3.id, now + 3600).unwrap();
+        let visible = bus.open_decisions(None, false, now).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].card_id, p0.id);
+
+        // Answering P0 marks it answered and emits DecisionAnswer packet immediately
+        let (dec, ans) = bus
+            .answer_decision(&p0.id, "approve", None, Some("verified"))
+            .unwrap();
+        assert_eq!(dec.status, "answered");
+        assert_eq!(ans.topic, "decisions.answers");
+        assert_eq!(ans.parent_id.as_deref(), Some(p0.id.as_str()));
+
+        // Summary exports atomically
+        let (summary_path, summary) = bus.export_summary(&tmp.path().join("hub"), now).unwrap();
+        assert!(summary_path.exists());
+        assert_eq!(summary.open_decisions, 0);
+        assert_eq!(summary.channels.len(), 2);
+    }
+}
