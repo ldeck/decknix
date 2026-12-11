@@ -51,6 +51,12 @@ nix build .#darwinConfigurations.default.system --impure \
 **Every code change must include corresponding documentation updates.** This is
 non-negotiable. Specifically:
 
+- **Site docs (`docs/src/` & `docs/src/SUMMARY.md`)**: Update or add mdBook
+  pages under `docs/src/` whenever adding, changing, or removing CLI commands,
+  Darwin services, Home modules, or Agent Shell workflows, and link every new
+  page in `docs/src/SUMMARY.md` under a clear category (zero orphaned `.md`
+  files). Keep `docs/src/cli/overview.md` and `docs/src/modules/services.md`
+  summary lists current.
 - **README.md files**: Update module READMEs when adding, changing, or removing
   features, keybindings, options, or behaviour.
 - **AGENTS.md files**: Update when architecture, conventions, or workflows change.

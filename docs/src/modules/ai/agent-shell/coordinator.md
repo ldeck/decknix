@@ -32,7 +32,7 @@ Automated turns arriving via `[decknix message ...]` or `[decknix spawn ...]` ar
 
 - **`Pipeline` section** (cache-backed reader of `~/.config/decknix/hub/pipeline.json`, zero subprocesses on paint):
   - Tracks 8 ordered stages (`detected` `◌`, `queued` `⏳`, `claimed` `◈`, `processing` `◐`, `waiting-human` `⚑`, `shipping` `⇢`, `done` `✓`, `blocked` `✗`) with `prev→cur` transition trails, a 60s `✦` flash marker, stuck/risk sub-lines, `pr-open` / `build✗` / `prd⇢` tags, `#number`-preserving repo truncation, an 8-row active cap (`TAB` expands), and folded `▸ ✓ N shipped (24h)`.
-  - Row actions: `deckmacs-sidebar-pipeline-inspect-history`, human-confirmed `deckmacs-sidebar-pipeline-nudge-lane`, and `deckmacs-sidebar-pipeline-toggle-rule`.
+  - Pressing **`RET`** on any `Pipeline` row opens `decknix-sidebar-pipeline-menu`: `j` jump to owning session/coordinator, `i` inspect stage history, `v` open `*PR Review*`, `n` nudge lane/role (confirmed), `a` acknowledge/snooze alert (`decknix router ack`, auto-detecting Kargo stage), `p` pause/resume router rule, and `o`/`b`/`c` open/browse/copy URL.
 - **`Tokens` section & `*Token Usage*` workbench (`M-x deckmacs-token-usage`):**
   - Distinct provider Nerd Font icons (`✻` Claude, `` Codex, `` Antigravity, `` Vertex AI, `` local `decknix-llm`).
   - `TAB` on any account row expands per-harness/model/thinking 24h & 7d usage (or per-task shadow confidence for `decknix` local LLM).
