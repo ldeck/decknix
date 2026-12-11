@@ -168,11 +168,11 @@ in {
           login = mkDefault "claude auth login";
         };
       } // optionalAttrs (config.decknix.ai.pi.enable or false) {
-        pi-codex = {
+        codex = {
           org = mkDefault "ai";
-          description = mkDefault "OpenAI Codex (via Pi auth.json)";
-          check = mkDefault "jq -e '.\"openai-codex\".access != null and (.\"openai-codex\".expires // 0) > (now * 1000)' ~/.pi/agent/auth.json >/dev/null 2>&1";
-          login = mkDefault "pi";
+          description = mkDefault "OpenAI Codex (OAuth via pi auth)";
+          check = mkDefault "pi auth check --provider openai-codex >/dev/null 2>&1";
+          login = mkDefault "pi auth login openai-codex";
         };
         vertex = {
           org = mkDefault "ai";
@@ -191,8 +191,8 @@ in {
         auggie = {
           org = mkDefault "ai";
           description = mkDefault "Augment Code CLI (auggie)";
-          check = mkDefault "test -f ~/.augment/session.json";
-          login = mkDefault "auggie --login";
+          check = mkDefault "test -s ~/.augment/session.json";
+          login = mkDefault "auggie auth login";
         };
       };
     }

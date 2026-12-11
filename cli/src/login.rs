@@ -257,7 +257,7 @@ pub fn run(args: &LoginArgs) -> i32 {
             println!("  \x1b[32m✓\x1b[0m {} authenticated", st.name);
             if matches!(
                 st.name.as_str(),
-                "kargo" | "gh" | "atlassian" | "gcloud" | "claude" | "pi-codex" | "vertex"
+                "kargo" | "gh" | "atlassian" | "gcloud" | "claude" | "codex" | "pi-codex" | "vertex"
             ) {
                 refresh_hub = true;
             }
