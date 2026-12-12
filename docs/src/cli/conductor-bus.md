@@ -14,6 +14,13 @@ Every event is an immutable, offset-ordered, schema-versioned **Packet**:
 
 On every write, `decknix bus` atomically refreshes `~/.config/decknix/hub/conductor-summary.json` (channel unread/priority counts and priority-sorted open `DecisionCard`s) so Emacs `*Conductor*` and `*Agent Sidebar*` paint with zero subprocesses.
 
+## Automatic Decision Producers & Immediate Dispatch (Slice 2)
+
+- Every `decknix router tick` automatically publishes idempotent `DecisionCard` packets for:
+  - Human-gated router events (`kargo.prd_ready`, `kargo.stage_failed`, `kargo.build_failed`, `pr.approved_with_comments`, `lane.blocked_turn`).
+  - Live `asking` (`CHOOSE ONE`) sessions in `~/.local/state/decknix/sessions/*.json`, parsing numbered options (`1. ... [recommended]`) and auto-expiring cards once the session leaves `asking`.
+- Answering any card via `decknix bus answer <card_id> --choice <key>` (or pressing `1`–`9` in Emacs `*Decisions*`) executes that card's `on_answer` action immediately (`session_send` or `router_ack`) with zero batching. Pass `--no-dispatch` to record the `DecisionAnswer` packet without triggering side effects.
+
 ## Commands
 
 ```bash

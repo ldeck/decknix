@@ -29,7 +29,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 2: Unified `DecisionCard` Inbox & Immediate Per-Card Dispatch (`decknix` + `deckmacs`)
+## Slice 2: Unified `DecisionCard` Inbox & Immediate Per-Card Dispatch (`decknix` + `deckmacs`) ✓
+
+- **Status:** **Completed** (`resolve_on_answer_action` + `execute_answer_dispatch` immediate dispatch in `cli/src/bus.rs`; `sync_decisions_to_bus` + `parse_asking_options` + `expire_stale_decisions` in `cli/src/router.rs` publishing human-gated router events and live `CHOOSE ONE` prompts into `bus.db` + `conductor-summary.json`; `deckmacs-decisions.el` sidebar `⚑ Decisions` badge & `*Decisions*` immediate-dispatch inbox with ERT tests).
 **Goal:** Retire `/tmp/.../decisions-*.org` on day 1; answer any single decision immediately while deferring others.
 - **Changes:**
   - Wire existing decision producers into `decknix bus publish --kind decision`:

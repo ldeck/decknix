@@ -1612,6 +1612,233 @@ pub fn load_live_lanes(sessions_dir: &Path, now: i64) -> Vec<LiveLaneSnapshot> {
     out
 }
 
+/// Extract numbered options (`1. ...`, `2. ...`) from an `asking` session tail.
+pub fn parse_asking_options(tail: &str) -> Vec<Value> {
+    let mut opts = Vec::new();
+    for line in tail.lines() {
+        let trimmed = line.trim();
+        let mut chars = trimmed.chars();
+        let Some(first) = chars.next() else { continue };
+        if !first.is_ascii_digit() || first == '0' {
+            continue;
+        }
+        let rest = chars.as_str();
+        let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) else {
+            continue;
+        };
+        let recommended = body.to_ascii_lowercase().contains("[recommended]");
+        let label = body
+            .replace("[recommended]", "")
+            .replace("[RECOMMENDED]", "")
+            .trim()
+            .to_string();
+        opts.push(serde_json::json!({
+            "key": first.to_string(),
+            "label": label,
+            "recommended": recommended,
+            "destructive": body.to_ascii_lowercase().contains("irreversible") || body.to_ascii_lowercase().contains("destructive"),
+        }));
+    }
+    if opts.is_empty() {
+        opts.push(serde_json::json!({"key": "yes", "label": "Approve / proceed", "recommended": false, "destructive": false}));
+        opts.push(serde_json::json!({"key": "no", "label": "Hold / cancel", "recommended": false, "destructive": false}));
+    }
+    opts
+}
+
+fn short_sha8(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    h.finalize()[..4]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// Publish human-gated router events and live `asking` (`CHOOSE ONE`) sessions
+/// into the Agent Conductor SQLite EventBus, auto-expiring resolved asks, and
+/// atomically exporting `~/.config/decknix/hub/conductor-summary.json`.
+pub fn sync_decisions_to_bus(
+    bus: &crate::bus::SqliteEventBus,
+    events: &[RoutedEvent],
+    sessions_dir: &Path,
+    hub_dir: &Path,
+    now: i64,
+) -> anyhow::Result<usize> {
+    use crate::bus::{EventBus, NewPacket};
+    let mut published = 0usize;
+
+    // 1. Human-gated router events
+    for ev in events {
+        let (channel, priority, title, options, on_answer) = match ev.rule_id.as_str() {
+            "kargo.prd_ready" => (
+                "ships",
+                1,
+                format!("Production promotion ready: {}", ev.subject),
+                serde_json::json!([
+                    {"key": "promote", "label": "Promote to production", "recommended": false, "destructive": true},
+                    {"key": "hold", "label": "Hold in staging", "recommended": true, "destructive": false},
+                    {"key": "ack", "label": "Acknowledge / dismiss alert", "recommended": false, "destructive": false}
+                ]),
+                serde_json::json!({
+                    "choices": {
+                        "promote": { "kind": "session_send", "session_id": ev.effective_target, "message": format!("User approved production promotion for {}: proceed with prd promotion and verify.", ev.subject) },
+                        "ack": { "kind": "router_ack", "subject": ev.subject, "rule": "kargo.prd_ready" }
+                    }
+                }),
+            ),
+            "kargo.stage_failed" | "kargo.build_failed" => {
+                let is_prd = ev.message.to_ascii_lowercase().contains("-prd");
+                (
+                    if is_prd { "incidents" } else { "ships" },
+                    if is_prd { 0 } else { 2 },
+                    format!("Delivery failure: {}", ev.subject),
+                    serde_json::json!([
+                        {"key": "investigate", "label": "Investigate failure via lane", "recommended": true, "destructive": false},
+                        {"key": "ack", "label": "Acknowledge / silence alert", "recommended": false, "destructive": false}
+                    ]),
+                    serde_json::json!({
+                        "choices": {
+                            "investigate": { "kind": "session_send", "session_id": ev.effective_target, "message": format!("Investigate {}: {}", ev.subject, ev.message) },
+                            "ack": { "kind": "router_ack", "subject": ev.subject, "rule": ev.rule_id }
+                        }
+                    }),
+                )
+            }
+            "pr.approved_with_comments" => (
+                "pr-reviews",
+                1,
+                format!("Approved with comments: {}", ev.subject),
+                serde_json::json!([
+                    {"key": "ship", "label": "Ship now + follow-up PR for nits", "recommended": true, "destructive": false},
+                    {"key": "fix", "label": "Fix comments in this PR", "recommended": false, "destructive": false},
+                    {"key": "ack", "label": "Acknowledge (already handled)", "recommended": false, "destructive": false}
+                ]),
+                serde_json::json!({
+                    "choices": {
+                        "ship": { "kind": "session_send", "session_id": ev.effective_target, "message": format!("Classify comments on {} as non-blocking follow-ups, reply/resolve, and ship.", ev.subject) },
+                        "fix": { "kind": "session_send", "session_id": ev.effective_target, "message": format!("Fix remaining review comments in {} before merging.", ev.subject) },
+                        "ack": { "kind": "router_ack", "subject": ev.subject, "rule": "pr.approved_with_comments" }
+                    }
+                }),
+            ),
+            "lane.blocked_turn" => (
+                "lanes",
+                1,
+                format!("Lane blocked >30m: {}", ev.subject),
+                serde_json::json!([
+                    {"key": "nudge", "label": "Nudge lane for status", "recommended": true, "destructive": false},
+                    {"key": "ack", "label": "Acknowledge (known long run)", "recommended": false, "destructive": false}
+                ]),
+                serde_json::json!({
+                    "choices": {
+                        "nudge": { "kind": "session_send", "session_id": ev.subject, "message": "Status check: you have been in a single turn >30m. Report progress or blockers." },
+                        "ack": { "kind": "router_ack", "subject": ev.subject, "rule": "lane.blocked_turn" }
+                    }
+                }),
+            ),
+            _ => continue,
+        };
+        let cid = format!("router:{}:{}:{}", ev.rule_id, ev.subject, short_sha8(&ev.message));
+        let rec = bus.publish(NewPacket {
+            topic: "decisions".to_string(),
+            partition_key: ev.subject.clone(),
+            parent_id: None,
+            correlation_id: Some(cid),
+            kind: "decision".to_string(),
+            schema_version: 1,
+            priority,
+            channel: Some(channel.to_string()),
+            tags: vec![ev.rule_id.clone(), ev.intended_role.clone()],
+            payload: serde_json::json!({
+                "title": title,
+                "context": ev.message,
+                "rule_id": ev.rule_id,
+                "subject": ev.subject,
+                "options": options,
+                "on_answer": on_answer,
+            }),
+        })?;
+        if !rec.deduplicated {
+            published += 1;
+        }
+    }
+
+    // 2. Live `asking` sessions (CHOOSE ONE / human decisions)
+    let mut active_ask_cids = std::collections::HashSet::new();
+    if let Ok(entries) = fs::read_dir(sessions_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with('_'))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let state = val.get("state").and_then(Value::as_str).unwrap_or("");
+            if state != "asking" {
+                continue;
+            }
+            let id = val.get("id").and_then(Value::as_str).unwrap_or("");
+            let tail = val.get("tail").and_then(Value::as_str).unwrap_or("").trim();
+            if id.is_empty() || tail.is_empty() {
+                continue;
+            }
+            let buffer = val.get("buffer").and_then(Value::as_str).unwrap_or(id);
+            let tags: Vec<String> = val
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            let cid = format!("ask:{}:{}", id, short_sha8(tail));
+            active_ask_cids.insert(cid.clone());
+            let options = parse_asking_options(tail);
+            let short_id = if id.len() >= 8 { &id[..8] } else { id };
+            let rec = bus.publish(NewPacket {
+                topic: "decisions".to_string(),
+                partition_key: format!("session:{}", short_id),
+                parent_id: None,
+                correlation_id: Some(cid),
+                kind: "decision".to_string(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some("decisions".to_string()),
+                tags,
+                payload: serde_json::json!({
+                    "title": format!("{} needs your decision", buffer),
+                    "context": tail,
+                    "session_id": id,
+                    "buffer": buffer,
+                    "options": options,
+                    "on_answer": {
+                        "kind": "session_send",
+                        "session_id": id,
+                        "reason": "conductor-decision"
+                    }
+                }),
+            })?;
+            if !rec.deduplicated {
+                published += 1;
+            }
+        }
+    }
+    let _ = bus.expire_stale_decisions("ask:", &active_ask_cids);
+    let _ = bus.export_summary(hub_dir, now);
+    Ok(published)
+}
+
 pub fn run(action: RouterAction) -> anyhow::Result<i32> {
     let (config_dir, state_root) = default_dirs();
     let router_state_dir = state_root.join("router");
@@ -1644,6 +1871,16 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
             if !args.dry_run {
                 let _ = write_pipeline_feed(&config_dir.join("hub"), &feed);
                 state.save(&router_state_dir)?;
+                let (bus_db, _) = crate::bus::default_bus_paths();
+                if let Ok(bus) = crate::bus::SqliteEventBus::open(&bus_db) {
+                    let _ = sync_decisions_to_bus(
+                        &bus,
+                        &events,
+                        &state_root.join("sessions"),
+                        &config_dir.join("hub"),
+                        now,
+                    );
+                }
                 for ev in events.iter().take(3) {
                     if crate::llm::shadow_eval_router_event(
                         &ev.rule_id,
@@ -2424,5 +2661,53 @@ mod tests {
         // External repo is absent from pipeline.json
         let feed = build_pipeline_feed(&cfg, &mut state, &wip, &kargo, &[], now);
         assert!(!feed.items.iter().any(|i| i.repo.contains("nix-docker")));
+    }
+
+    #[test]
+    fn sync_decisions_extracts_choose_one_idempotently_and_expires_when_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let hub_dir = tmp.path().join("hub");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let bus = crate::bus::SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+
+        let tail = "CHOOSE ONE\n----------\n1. Merge #35  [recommended]\n2. Hold #35\n";
+        let opts = parse_asking_options(tail);
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0]["key"], "1");
+        assert_eq!(opts[0]["recommended"], true);
+
+        let sess_path = sessions_dir.join("a1e1c861.json");
+        fs::write(
+            &sess_path,
+            json!({
+                "id": "a1e1c861",
+                "buffer": "*Claude: test/repo*",
+                "state": "asking",
+                "tags": ["test"],
+                "tail": tail
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let n1 = sync_decisions_to_bus(&bus, &[], &sessions_dir, &hub_dir, 1000).unwrap();
+        assert_eq!(n1, 1);
+        // Second sync with identical state deduplicates cleanly
+        let n2 = sync_decisions_to_bus(&bus, &[], &sessions_dir, &hub_dir, 1060).unwrap();
+        assert_eq!(n2, 0);
+        assert!(hub_dir.join("conductor-summary.json").exists());
+
+        // Session leaves asking state -> card auto-expires
+        fs::write(
+            &sess_path,
+            json!({"id": "a1e1c861", "buffer": "*Claude: test/repo*", "state": "idle", "tail": ""})
+                .to_string(),
+        )
+        .unwrap();
+        sync_decisions_to_bus(&bus, &[], &sessions_dir, &hub_dir, 1120).unwrap();
+        assert!(crate::bus::EventBus::open_decisions(&bus, None, false, 1120)
+            .unwrap()
+            .is_empty());
     }
 }

@@ -2115,6 +2115,9 @@ Options:
       --note <NOTE>
           Optional operator note
 
+      --no-dispatch
+          Record the answer packet without executing the card's `on_answer` dispatch
+
       --json
           Output JSON
 

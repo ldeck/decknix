@@ -188,6 +188,10 @@ pub struct AnswerArgs {
     #[arg(long)]
     pub note: Option<String>,
 
+    /// Record the answer packet without executing the card's `on_answer` dispatch
+    #[arg(long)]
+    pub no_dispatch: bool,
+
     /// Output JSON
     #[arg(long)]
     pub json: bool,
@@ -291,6 +295,146 @@ pub struct ConductorSummary {
     pub p1_count: usize,
     pub channels: Vec<ChannelSummary>,
     pub decisions: Vec<DecisionRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AnswerDispatch {
+    SessionSend {
+        session_id: String,
+        message: String,
+        reason: String,
+    },
+    RouterAck {
+        subject: String,
+        stage: Option<String>,
+        rule: Option<String>,
+        reason: String,
+    },
+}
+
+/// Resolve the immediate per-card dispatch action from a DecisionCard's payload
+/// (`payload.on_answer`) and the user's chosen option / edited text / note.
+pub fn resolve_on_answer_action(
+    payload: &Value,
+    choice: &str,
+    edited_text: Option<&str>,
+    note: Option<&str>,
+) -> Option<AnswerDispatch> {
+    let oa = payload.get("on_answer")?;
+    let spec = oa
+        .get("choices")
+        .and_then(|c| c.get(choice))
+        .unwrap_or(oa);
+    let kind = spec.get("kind").and_then(Value::as_str)?;
+    match kind {
+        "session_send" => {
+            let session_id = spec
+                .get("session_id")
+                .or_else(|| oa.get("session_id"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let base = edited_text
+                .map(str::to_string)
+                .or_else(|| spec.get("message").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| choice.to_string());
+            let message = match note.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(n) => format!("{}\n\nNote: {}", base, n),
+                None => base,
+            };
+            let reason = spec
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("conductor-decision")
+                .to_string();
+            Some(AnswerDispatch::SessionSend {
+                session_id,
+                message,
+                reason,
+            })
+        }
+        "router_ack" => {
+            let subject = spec
+                .get("subject")
+                .or_else(|| oa.get("subject"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let stage = spec
+                .get("stage")
+                .or_else(|| oa.get("stage"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let rule = spec
+                .get("rule")
+                .or_else(|| oa.get("rule"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let reason = note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| spec.get("reason").and_then(Value::as_str))
+                .unwrap_or("acknowledged from Conductor DecisionCard")
+                .to_string();
+            Some(AnswerDispatch::RouterAck {
+                subject,
+                stage,
+                rule,
+                reason,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn execute_answer_dispatch(action: &AnswerDispatch) -> Result<String> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("decknix"));
+    match action {
+        AnswerDispatch::SessionSend {
+            session_id,
+            message,
+            reason,
+        } => {
+            let st = std::process::Command::new(&exe)
+                .args([
+                    "session",
+                    "send",
+                    session_id,
+                    "--when",
+                    "any",
+                    "--reason",
+                    reason,
+                    "-m",
+                    message,
+                ])
+                .status()
+                .with_context(|| format!("dispatching reply to session {}", session_id))?;
+            if !st.success() {
+                anyhow::bail!("decknix session send {} exited with {}", session_id, st);
+            }
+            Ok(format!("dispatched to session {}", session_id))
+        }
+        AnswerDispatch::RouterAck {
+            subject,
+            stage,
+            rule,
+            reason,
+        } => {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["router", "ack", subject]);
+            if let Some(st) = stage {
+                cmd.args(["--stage", st]);
+            }
+            if let Some(r) = rule {
+                cmd.args(["--rule", r]);
+            }
+            cmd.args(["--reason", reason]);
+            let st = cmd.status()?;
+            if !st.success() {
+                anyhow::bail!("decknix router ack {} exited with {}", subject, st);
+            }
+            Ok(format!("acknowledged {} in router", subject))
+        }
+    }
 }
 
 /// Kafka-shaped EventBus contract. Backed locally by `SqliteEventBus`;
@@ -458,6 +602,44 @@ impl SqliteEventBus {
         fs::write(&tmp, serde_json::to_string_pretty(&summary)?)?;
         fs::rename(&tmp, &dest)?;
         Ok((dest, summary))
+    }
+
+    /// Expire open/deferred decisions whose packet `correlation_id` starts with
+    /// `prefix` and is no longer present in `active_correlation_ids`.
+    pub fn expire_stale_decisions(
+        &self,
+        prefix: &str,
+        active_correlation_ids: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT d.card_id, p.correlation_id
+             FROM decisions d
+             JOIN packets p ON p.offset = d.packet_offset
+             WHERE d.status IN ('open', 'deferred') AND p.correlation_id LIKE ?1",
+        )?;
+        let pattern = format!("{}%", prefix);
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut stale_ids = Vec::new();
+        for r in rows {
+            let (card_id, cid) = r?;
+            if let Some(c) = cid {
+                if !active_correlation_ids.contains(&c) {
+                    stale_ids.push(card_id);
+                }
+            }
+        }
+        drop(stmt);
+        let mut expired = 0usize;
+        for cid in stale_ids {
+            expired += conn.execute(
+                "UPDATE decisions SET status = 'expired' WHERE card_id = ?1",
+                params![cid],
+            )?;
+        }
+        Ok(expired)
     }
 }
 
@@ -1043,13 +1225,37 @@ pub fn run(action: BusAction) -> Result<i32> {
                 args.edit.as_deref(),
                 args.note.as_deref(),
             )?;
+            let mut dispatch_note: Option<String> = None;
+            if !args.no_dispatch {
+                if let Some(action) = resolve_on_answer_action(
+                    &dec.payload,
+                    &args.choice,
+                    args.edit.as_deref(),
+                    args.note.as_deref(),
+                ) {
+                    dispatch_note = Some(execute_answer_dispatch(&action)?);
+                }
+            }
             let _ = bus.export_summary(&hub_dir, now);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&json!({"decision": dec, "answer_packet": ans}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "decision": dec,
+                        "answer_packet": ans,
+                        "dispatched": dispatch_note
+                    }))?
+                );
             } else {
                 println!(
-                    "Answered {} -> choice='{}' (emitted {} on decisions.answers)",
-                    dec.card_id, args.choice, ans.id
+                    "Answered {} -> choice='{}' (emitted {} on decisions.answers{})",
+                    dec.card_id,
+                    args.choice,
+                    ans.id,
+                    dispatch_note
+                        .as_deref()
+                        .map(|d| format!("; {}", d))
+                        .unwrap_or_default()
                 );
             }
             Ok(0)
@@ -1223,5 +1429,56 @@ mod tests {
         assert!(summary_path.exists());
         assert_eq!(summary.open_decisions, 0);
         assert_eq!(summary.channels.len(), 2);
+    }
+
+    #[test]
+    fn on_answer_resolution_and_stale_expiration() {
+        let payload = json!({
+            "title": "Choose next step",
+            "on_answer": {
+                "kind": "session_send",
+                "session_id": "a1e1c861",
+                "choices": {
+                    "ack": { "kind": "router_ack", "subject": "acme/widgets#42", "stage": "uk-prd" }
+                }
+            }
+        });
+        assert_eq!(
+            resolve_on_answer_action(&payload, "1", None, Some("go ahead")),
+            Some(AnswerDispatch::SessionSend {
+                session_id: "a1e1c861".into(),
+                message: "1\n\nNote: go ahead".into(),
+                reason: "conductor-decision".into(),
+            })
+        );
+        assert_eq!(
+            resolve_on_answer_action(&payload, "ack", None, Some("stale")),
+            Some(AnswerDispatch::RouterAck {
+                subject: "acme/widgets#42".into(),
+                stage: Some("uk-prd".into()),
+                rule: None,
+                reason: "stale".into(),
+            })
+        );
+
+        let tmp = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+        bus.publish(NewPacket {
+            topic: "decisions".into(),
+            partition_key: "sess-1".into(),
+            parent_id: None,
+            correlation_id: Some("ask:sess-1:abcd".into()),
+            kind: "decision".into(),
+            schema_version: 1,
+            priority: 1,
+            channel: Some("decisions".into()),
+            tags: vec![],
+            payload: json!({"title": "Old ask"}),
+        })
+        .unwrap();
+        let active = std::collections::HashSet::new();
+        let expired = bus.expire_stale_decisions("ask:", &active).unwrap();
+        assert_eq!(expired, 1);
+        assert!(bus.open_decisions(None, false, now_epoch()).unwrap().is_empty());
     }
 }
