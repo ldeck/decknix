@@ -106,3 +106,9 @@ decknix conductor tick --dry-run
 decknix conductor tick
 decknix conductor daemon --interval 15
 ```
+
+## Compaction, Archival & Cloud Portability (Slice 6)
+
+Closed packets older than 30 days are archived to Zstandard-compressed JSONL (`~/.local/state/decknix/conductor/archives/bus-archive-*.jsonl.zst`) and vacuumed automatically every Sunday by `org.nixos.decknix-session-gc` (or manually via `decknix bus compact [--older-than-days 30] [--dry-run]`). Packets belonging to `open`/`deferred` DecisionCards or active pipelines are never pruned.
+
+The wire format is versioned in `cli/eventbus-packet.schema.json` (and `docs/specs/agent-conductor/eventbus-contract.md`), keeping `SqliteEventBus` drop-in interchangeable with future Kafka, Redpanda, or Pub/Sub adapters.

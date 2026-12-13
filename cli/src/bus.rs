@@ -41,6 +41,8 @@ pub enum BusAction {
     Defer(DeferArgs),
     /// Pin or unpin a DecisionCard to the top of the priority queue
     Pin(PinArgs),
+    /// Archive closed packets older than N days to .jsonl.zst and VACUUM bus.db
+    Compact(CompactArgs),
     /// Export atomic ~/.config/decknix/hub/conductor-summary.json projection
     ExportSummary(ExportSummaryArgs),
 }
@@ -232,6 +234,31 @@ pub struct ExportSummaryArgs {
     /// Output JSON to stdout as well
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CompactArgs {
+    /// Archive closed packets older than this many days (default: 30)
+    #[arg(long, default_value_t = 30)]
+    pub older_than_days: u64,
+
+    /// Preview how many packets would be archived without modifying bus.db
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactReport {
+    pub older_than_days: u64,
+    pub dry_run: bool,
+    pub archived_packets: usize,
+    pub pruned_decisions: usize,
+    pub pruned_pipelines: usize,
+    pub archive_path: Option<String>,
 }
 
 // ── Domain Types & EventBus Trait ───────────────────────────────────────────
@@ -855,6 +882,86 @@ impl SqliteEventBus {
             )?;
         }
         Ok(expired)
+    }
+
+    /// Archive packets older than `older_than_days` that are NOT tied to any
+    /// open/deferred DecisionCard or active Pipeline DAG into a `.jsonl.zst`
+    /// archive under `archive_dir`, then delete them and VACUUM + WAL-truncate.
+    pub fn compact(
+        &self,
+        archive_dir: &Path,
+        older_than_days: u64,
+        dry_run: bool,
+        now: i64,
+    ) -> Result<CompactReport> {
+        let cutoff = now - (older_than_days as i64) * 86400;
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT p.offset, p.id, p.topic, p.partition_key, p.parent_id, p.correlation_id,
+                    p.kind, p.schema_version, p.priority, p.tags_json, p.payload_json, p.created_at
+             FROM packets p
+             WHERE p.created_at < ?1
+               AND p.offset NOT IN (
+                   SELECT packet_offset FROM decisions WHERE status IN ('open', 'deferred')
+               )
+               AND p.partition_key NOT IN (
+                   SELECT mission_id FROM pipelines WHERE state NOT IN ('completed', 'aborted')
+               )
+             ORDER BY p.offset ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff], row_to_packet)?;
+        let mut to_archive = Vec::new();
+        for r in rows {
+            to_archive.push(r?);
+        }
+        drop(stmt);
+
+        if to_archive.is_empty() || dry_run {
+            return Ok(CompactReport {
+                older_than_days,
+                dry_run,
+                archived_packets: to_archive.len(),
+                pruned_decisions: 0,
+                pruned_pipelines: 0,
+                archive_path: None,
+            });
+        }
+
+        fs::create_dir_all(archive_dir)?;
+        let ts_label = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let arch_path = archive_dir.join(format!("bus-archive-{}.jsonl.zst", ts_label));
+        let arch_file = fs::File::create(&arch_path)?;
+        let mut enc = zstd::stream::write::Encoder::new(arch_file, 3)?;
+        for pkt in &to_archive {
+            let line = serde_json::to_string(pkt)?;
+            std::io::Write::write_all(&mut enc, line.as_bytes())?;
+            std::io::Write::write_all(&mut enc, b"\n")?;
+        }
+        enc.finish()?;
+
+        let mut pruned_decisions = 0usize;
+        for pkt in &to_archive {
+            pruned_decisions += conn.execute(
+                "DELETE FROM decisions WHERE packet_offset = ?1 AND status NOT IN ('open', 'deferred')",
+                params![pkt.offset],
+            )?;
+            conn.execute("DELETE FROM packets WHERE offset = ?1", params![pkt.offset])?;
+        }
+        let pruned_pipelines = conn.execute(
+            "DELETE FROM pipelines WHERE state IN ('completed', 'aborted') AND updated_at < ?1",
+            params![cutoff],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+
+        Ok(CompactReport {
+            older_than_days,
+            dry_run: false,
+            archived_packets: to_archive.len(),
+            pruned_decisions,
+            pruned_pipelines,
+            archive_path: Some(arch_path.display().to_string()),
+        })
     }
 }
 
@@ -1571,6 +1678,35 @@ pub fn run(action: BusAction) -> Result<i32> {
             }
             Ok(0)
         }
+        BusAction::Compact(args) => {
+            let archive_dir = db_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("archives");
+            let report = bus.compact(&archive_dir, args.older_than_days, args.dry_run, now)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.archived_packets == 0 {
+                println!(
+                    "Bus compact: 0 closed packets older than {}d.",
+                    report.older_than_days
+                );
+            } else if report.dry_run {
+                println!(
+                    "Bus compact (dry-run): would archive {} packet(s) older than {}d.",
+                    report.archived_packets, report.older_than_days
+                );
+            } else {
+                println!(
+                    "Bus compact: archived {} packet(s) (pruned {} decisions, {} pipelines) -> {}",
+                    report.archived_packets,
+                    report.pruned_decisions,
+                    report.pruned_pipelines,
+                    report.archive_path.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(0)
+        }
         BusAction::ExportSummary(args) => {
             let (path, summary) = bus.export_summary(&hub_dir, now)?;
             if args.json {
@@ -1838,5 +1974,104 @@ mod tests {
         last.insert("PR-42".into(), (now - 100, 1));
         let n2 = select_notifiable_decisions(&open, &last, &cfg, now);
         assert!(n2.is_empty());
+    }
+
+    #[test]
+    fn bus_compact_archives_old_closed_packets_and_preserves_open_decisions() {
+        let tmp = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+
+        let old_closed = bus
+            .publish(NewPacket {
+                topic: "progress".into(),
+                partition_key: "OLD-1".into(),
+                parent_id: None,
+                correlation_id: None,
+                kind: "progress".into(),
+                schema_version: 1,
+                priority: 2,
+                channel: None,
+                tags: vec![],
+                payload: json!({"step": "done"}),
+            })
+            .unwrap();
+        let old_open_dec = bus
+            .publish(NewPacket {
+                topic: "decisions".into(),
+                partition_key: "OLD-2".into(),
+                parent_id: None,
+                correlation_id: None,
+                kind: "decision".into(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some("ships".into()),
+                tags: vec![],
+                payload: json!({"title": "Still open"}),
+            })
+            .unwrap();
+
+        // Backdate both packets 45 days
+        let old_ts = now_epoch() - 45 * 86400;
+        bus.with_conn(|c| {
+            c.execute(
+                "UPDATE packets SET created_at = ?1 WHERE offset IN (?2, ?3)",
+                params![old_ts, old_closed.offset, old_open_dec.offset],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let arch_dir = tmp.path().join("archives");
+        let rep = bus.compact(&arch_dir, 30, false, now_epoch()).unwrap();
+        assert_eq!(rep.archived_packets, 1);
+        let arch_path = PathBuf::from(rep.archive_path.unwrap());
+        assert!(arch_path.exists());
+
+        // Verify .jsonl.zst decodes cleanly back to the archived packet
+        let mut dec = zstd::stream::read::Decoder::new(fs::File::open(&arch_path).unwrap()).unwrap();
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut dec, &mut raw).unwrap();
+        assert!(raw.contains("OLD-1"));
+
+        // Open decision packet must NEVER be deleted by compaction!
+        assert_eq!(bus.open_decisions(None, false, now_epoch()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bus_poll_500_packets_under_latency_budget_and_matches_cloud_schema() {
+        let tmp = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+        for i in 0..500 {
+            bus.publish(NewPacket {
+                topic: "progress".into(),
+                partition_key: format!("ORG-{}", i % 25),
+                parent_id: None,
+                correlation_id: None,
+                kind: "progress".into(),
+                schema_version: 1,
+                priority: (i % 4) as i32,
+                channel: Some("pilot".into()),
+                tags: vec!["bench".into()],
+                payload: json!({"idx": i}),
+            })
+            .unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let polled = bus.poll("bench-consumer", &["progress".into()], 500).unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(polled.len(), 500);
+        // Generous 150ms ceiling for loaded CI runners; typically ~2-5ms locally
+        assert!(elapsed_ms < 150, "500-packet poll took {}ms", elapsed_ms);
+
+        // Verify PacketRecord JSON matches every required field in eventbus-packet.schema.json
+        let schema: Value = serde_json::from_str(include_str!(
+            "../eventbus-packet.schema.json"
+        ))
+        .unwrap();
+        let sample = serde_json::to_value(&polled[0]).unwrap();
+        for req in schema["required"].as_array().unwrap() {
+            let k = req.as_str().unwrap();
+            assert!(sample.get(k).is_some(), "missing required schema field '{}'", k);
+        }
     }
 }

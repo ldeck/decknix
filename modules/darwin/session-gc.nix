@@ -14,6 +14,7 @@ let
   # No external tools needed at runtime (zstd is linked into the CLI), so a bare
   # exec is enough even under launchd's minimal PATH.
   gcScript = pkgs.writeShellScript "decknix-session-gc" ''
+    ${pkgs.decknix-cli}/bin/decknix bus compact --older-than-days 30 || true
     exec ${pkgs.decknix-cli}/bin/decknix session gc
   '';
 in

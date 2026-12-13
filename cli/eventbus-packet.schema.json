@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ldeck.github.io/decknix/schemas/eventbus-packet-v1.json",
+  "title": "Decknix Agent Conductor EventBus Packet",
+  "type": "object",
+  "required": [
+    "offset",
+    "id",
+    "topic",
+    "partition_key",
+    "kind",
+    "schema_version",
+    "priority",
+    "tags",
+    "payload",
+    "created_at"
+  ],
+  "properties": {
+    "offset": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonic per-bus (or per-partition in Kafka) immutable log offset."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^pkt_[0-9a-f]{16}$",
+      "description": "Globally unique packet identifier."
+    },
+    "topic": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Canonical topic name: directives | progress | decisions | decisions.answers | pipelines.events | artifacts | dlq.<topic>."
+    },
+    "partition_key": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Mission or thread key guaranteeing ordered delivery (e.g. ORG-123, acme/widgets#42)."
+    },
+    "parent_id": {
+      "type": ["string", "null"],
+      "description": "Optional prior packet ID for threaded amendments, replies, or DecisionAnswers."
+    },
+    "correlation_id": {
+      "type": ["string", "null"],
+      "description": "Optional idempotency key unique per topic (prevents duplicate packets on retries)."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["directive", "progress", "decision", "answer", "artifact"]
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3,
+      "description": "0=P0 Urgent, 1=P1 Human Blocker, 2=P2 Active Mission, 3=P3 Maintenance."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "payload": {
+      "type": "object",
+      "description": "Kind-specific JSON payload (e.g. DecisionCard options + on_answer, Progress tier + log_path)."
+    },
+    "created_at": {
+      "type": "integer",
+      "description": "Unix epoch seconds (UTC)."
+    },
+    "deduplicated": {
+      "type": "boolean",
+      "default": false
+    }
+  }
+}

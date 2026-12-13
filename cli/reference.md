@@ -1893,6 +1893,7 @@ Commands:
   answer          Answer a single DecisionCard immediately (emits a DecisionAnswer packet)
   defer           Defer / snooze a single DecisionCard without blocking other cards
   pin             Pin or unpin a DecisionCard to the top of the priority queue
+  compact         Archive closed packets older than N days to .jsonl.zst and VACUUM bus.db
   export-summary  Export atomic ~/.config/decknix/hub/conductor-summary.json projection
 
 Options:
@@ -2166,6 +2167,29 @@ Arguments:
 Options:
       --unpin
           Remove pin instead of setting it
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus compact`
+
+```text
+Archive closed packets older than N days to .jsonl.zst and VACUUM bus.db
+
+Usage: decknix bus compact [OPTIONS]
+
+Options:
+      --older-than-days <OLDER_THAN_DAYS>
+          Archive closed packets older than this many days (default: 30)
+
+          [default: 30]
+
+      --dry-run
+          Preview how many packets would be archived without modifying bus.db
 
       --json
           Output JSON

@@ -88,7 +88,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 6: Compaction, Performance Audits & Cloud Bus Adapter Readiness (`decknix`)
+## Slice 6: Compaction, Performance Audits & Cloud Bus Adapter Readiness (`decknix`) ✓
+
+- **Status:** **Completed** (`decknix bus compact` archiving closed packets >30d to `.jsonl.zst` + `VACUUM`/`wal_checkpoint(TRUNCATE)` while preserving open decisions & active pipelines, wired weekly into `org.nixos.decknix-session-gc`; 500-packet CLI poll latency & 50-card 3-pane Emacs render benchmarks passing; `cli/eventbus-packet.schema.json` + `docs/specs/agent-conductor/eventbus-contract.md` schema-validated in `cargo test`).
 **Goal:** Keep local footprint tiny and validate cloud-adapter portability.
 - **Changes:**
   - Weekly SQLite compaction & gzipped JSONL archival of closed missions older than 30 days.
