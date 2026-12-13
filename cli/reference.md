@@ -1890,6 +1890,7 @@ Commands:
   decisions       List open DecisionCards sorted by priority (P0 -> P3)
   answer          Answer a single DecisionCard immediately (emits a DecisionAnswer packet)
   defer           Defer / snooze a single DecisionCard without blocking other cards
+  pin             Pin or unpin a DecisionCard to the top of the priority queue
   export-summary  Export atomic ~/.config/decknix/hub/conductor-summary.json projection
 
 Options:
@@ -2141,6 +2142,28 @@ Options:
           Duration (e.g. 30m, 2h, 1d)
 
           [default: 2h]
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix bus pin`
+
+```text
+Pin or unpin a DecisionCard to the top of the priority queue
+
+Usage: decknix bus pin [OPTIONS] <CARD_ID>
+
+Arguments:
+  <CARD_ID>
+          DecisionCard ID to pin or unpin
+
+Options:
+      --unpin
+          Remove pin instead of setting it
 
       --json
           Output JSON

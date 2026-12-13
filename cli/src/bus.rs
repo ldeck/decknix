@@ -39,6 +39,8 @@ pub enum BusAction {
     Answer(AnswerArgs),
     /// Defer / snooze a single DecisionCard without blocking other cards
     Defer(DeferArgs),
+    /// Pin or unpin a DecisionCard to the top of the priority queue
+    Pin(PinArgs),
     /// Export atomic ~/.config/decknix/hub/conductor-summary.json projection
     ExportSummary(ExportSummaryArgs),
 }
@@ -212,6 +214,20 @@ pub struct DeferArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct PinArgs {
+    /// DecisionCard ID to pin or unpin
+    pub card_id: String,
+
+    /// Remove pin instead of setting it
+    #[arg(long)]
+    pub unpin: bool,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct ExportSummaryArgs {
     /// Output JSON to stdout as well
     #[arg(long)]
@@ -259,12 +275,181 @@ pub struct DecisionRecord {
     pub mission_id: String,
     pub channel: String,
     pub priority: i32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub priority_score: i64,
     pub status: String,
     pub snoozed_until: Option<i64>,
     pub created_at: i64,
     pub answered_at: Option<i64>,
     pub title: String,
     pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConductorConfig {
+    #[serde(default = "default_notify_min_priority")]
+    pub notify_min_priority: i32,
+    #[serde(default = "default_notify_cooldown_secs")]
+    pub notify_cooldown_secs: i64,
+    #[serde(default)]
+    pub channel_boosts: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub tag_boosts: BTreeMap<String, i64>,
+}
+
+fn default_notify_min_priority() -> i32 {
+    1 // P0 + P1 only
+}
+
+fn default_notify_cooldown_secs() -> i64 {
+    900 // 15m per mission
+}
+
+impl Default for ConductorConfig {
+    fn default() -> Self {
+        Self {
+            notify_min_priority: default_notify_min_priority(),
+            notify_cooldown_secs: default_notify_cooldown_secs(),
+            channel_boosts: BTreeMap::new(),
+            tag_boosts: BTreeMap::new(),
+        }
+    }
+}
+
+impl ConductorConfig {
+    pub fn load(config_dir: &Path) -> Self {
+        let path = config_dir.join("conductor.toml");
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Deterministic priority score: P0=1000, P1=700, P2=400, P3=100,
+/// plus +10/hr age boost (capped at +200 so P3 never jumps P1/P0),
+/// plus +5000 when manually pinned (`!`), plus optional `conductor.toml` boosts.
+pub fn compute_decision_score(
+    priority: i32,
+    created_at: i64,
+    pinned: bool,
+    channel: &str,
+    tags: &[String],
+    cfg: &ConductorConfig,
+    now: i64,
+) -> i64 {
+    let base = match priority {
+        0 => 1000,
+        1 => 700,
+        2 => 400,
+        _ => 100,
+    };
+    let age_hours = ((now - created_at).max(0)) / 3600;
+    let age_boost = (age_hours * 10).min(200);
+    let pin_boost = if pinned { 5000 } else { 0 };
+    let ch_boost = cfg.channel_boosts.get(channel).copied().unwrap_or(0);
+    let tag_boost: i64 = tags
+        .iter()
+        .filter_map(|t| cfg.tag_boosts.get(t))
+        .copied()
+        .sum();
+    base + age_boost + pin_boost + ch_boost + tag_boost
+}
+
+/// Pure filter deciding which open decisions should fire an out-of-Emacs OS alert
+/// (`P0` and `P1` only, deduplicated per `mission_id` by cooldown unless a new `P0` arrives).
+pub fn select_notifiable_decisions<'a>(
+    decisions: &'a [DecisionRecord],
+    last_notified: &BTreeMap<String, (i64, i32)>,
+    cfg: &ConductorConfig,
+    now: i64,
+) -> Vec<&'a DecisionRecord> {
+    let mut out = Vec::new();
+    for d in decisions {
+        if d.priority > cfg.notify_min_priority {
+            continue;
+        }
+        let suppressed = match last_notified.get(&d.mission_id) {
+            Some((ts, prev_prio)) => {
+                // Escalation to P0 always breaks cooldown; otherwise honour cooldown
+                let escalated_to_p0 = d.priority == 0 && *prev_prio > 0;
+                !escalated_to_p0 && (now - *ts) < cfg.notify_cooldown_secs
+            }
+            None => false,
+        };
+        if !suppressed {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Fire grouped macOS notifications for `P0`/`P1` decisions when Emacs is not frontmost.
+pub fn notify_high_priority_decisions(
+    decisions: &[DecisionRecord],
+    state_dir: &Path,
+    cfg: &ConductorConfig,
+    now: i64,
+) -> usize {
+    let state_file = state_dir.join("notify-state.json");
+    let mut last_notified: BTreeMap<String, (i64, i32)> = fs::read_to_string(&state_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let to_notify = select_notifiable_decisions(decisions, &last_notified, cfg, now);
+    if to_notify.is_empty() {
+        return 0;
+    }
+
+    // Never interrupt when Emacs is already the focused frontmost macOS app.
+    let emacs_focused = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to get name of first application process whose frontmost is true",
+        ])
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .to_ascii_lowercase()
+                .contains("emacs")
+        })
+        .unwrap_or(false);
+    if emacs_focused {
+        return 0;
+    }
+
+    let mut sent = 0usize;
+    for d in to_notify.iter().take(3) {
+        let subtitle = format!("[P{}] #{} · {}", d.priority, d.channel, d.mission_id);
+        let title = d.title.replace('"', "'");
+        let sub_esc = subtitle.replace('"', "'");
+        let script = format!(
+            "display notification \"{}\" with title \"Agent Conductor\" subtitle \"{}\"",
+            title, sub_esc
+        );
+        let ok = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            last_notified.insert(d.mission_id.clone(), (now, d.priority));
+            sent += 1;
+        }
+    }
+    if sent > 0 {
+        let _ = fs::create_dir_all(state_dir);
+        let _ = fs::write(
+            &state_file,
+            serde_json::to_string_pretty(&last_notified).unwrap_or_default(),
+        );
+    }
+    sent
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,6 +632,7 @@ pub trait EventBus: Send + Sync {
     fn open_decisions(&self, channel: Option<&str>, include_deferred: bool, now: i64) -> Result<Vec<DecisionRecord>>;
     fn answer_decision(&self, card_id: &str, choice: &str, edited_text: Option<&str>, note: Option<&str>) -> Result<(DecisionRecord, PacketRecord)>;
     fn defer_decision(&self, card_id: &str, until_epoch: i64) -> Result<DecisionRecord>;
+    fn pin_decision(&self, card_id: &str, pinned: bool) -> Result<DecisionRecord>;
     fn list_channels(&self) -> Result<Vec<ChannelRecord>>;
     fn upsert_channel(&self, name: &str, description: &str, filter_tags: &[String], pinned: bool) -> Result<ChannelRecord>;
     fn delete_channel(&self, name: &str) -> Result<bool>;
@@ -506,6 +692,7 @@ impl SqliteEventBus {
                 mission_id     TEXT NOT NULL,
                 channel        TEXT NOT NULL,
                 priority       INTEGER NOT NULL DEFAULT 2,
+                pinned         INTEGER NOT NULL DEFAULT 0,
                 status         TEXT NOT NULL DEFAULT 'open',
                 snoozed_until  INTEGER,
                 created_at     INTEGER NOT NULL,
@@ -532,6 +719,11 @@ impl SqliteEventBus {
             );
             ",
         )?;
+        // Forward-compatible migration for existing bus.db files created before `pinned`.
+        let _ = conn.execute(
+            "ALTER TABLE decisions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -842,35 +1034,49 @@ impl EventBus for SqliteEventBus {
         include_deferred: bool,
         now: i64,
     ) -> Result<Vec<DecisionRecord>> {
+        let cfg = ConductorConfig::load(
+            &dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config/decknix"),
+        );
         let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
         let mut stmt = conn.prepare(
             "SELECT d.card_id, d.packet_offset, d.mission_id, d.channel, d.priority,
-                    d.status, d.snoozed_until, d.created_at, d.answered_at, p.payload_json
+                    COALESCE(d.pinned, 0), d.status, d.snoozed_until, d.created_at,
+                    d.answered_at, p.payload_json, p.tags_json
              FROM decisions d
              JOIN packets p ON p.offset = d.packet_offset
              WHERE (d.status = 'open' OR (?1 = 1 AND d.status = 'deferred') OR (d.status = 'deferred' AND d.snoozed_until IS NOT NULL AND d.snoozed_until <= ?2))
-               AND (?3 IS NULL OR d.channel = ?3)
-             ORDER BY d.priority ASC, d.created_at ASC",
+               AND (?3 IS NULL OR d.channel = ?3)",
         )?;
         let inc = if include_deferred { 1i32 } else { 0i32 };
         let rows = stmt.query_map(params![inc, now, channel], |r| {
-            let payload_raw: String = r.get(9)?;
+            let payload_raw: String = r.get(10)?;
+            let tags_raw: String = r.get(11)?;
             let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
             let title = payload
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("(untitled decision)")
                 .to_string();
+            let prio: i32 = r.get(4)?;
+            let pinned: bool = r.get::<_, i32>(5)? != 0;
+            let ch: String = r.get(3)?;
+            let created_at: i64 = r.get(8)?;
+            let score = compute_decision_score(prio, created_at, pinned, &ch, &tags, &cfg, now);
             Ok(DecisionRecord {
                 card_id: r.get(0)?,
                 packet_offset: r.get(1)?,
                 mission_id: r.get(2)?,
-                channel: r.get(3)?,
-                priority: r.get(4)?,
-                status: r.get(5)?,
-                snoozed_until: r.get(6)?,
-                created_at: r.get(7)?,
-                answered_at: r.get(8)?,
+                channel: ch,
+                priority: prio,
+                pinned,
+                priority_score: score,
+                status: r.get(6)?,
+                snoozed_until: r.get(7)?,
+                created_at,
+                answered_at: r.get(9)?,
                 title,
                 payload,
             })
@@ -879,6 +1085,11 @@ impl EventBus for SqliteEventBus {
         for r in rows {
             out.push(r?);
         }
+        out.sort_by(|a, b| {
+            b.priority_score
+                .cmp(&a.priority_score)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
         Ok(out)
     }
 
@@ -942,6 +1153,8 @@ impl EventBus for SqliteEventBus {
             mission_id,
             channel,
             priority,
+            pinned: false,
+            priority_score: 0,
             status: "answered".to_string(),
             snoozed_until: None,
             created_at,
@@ -963,13 +1176,14 @@ impl EventBus for SqliteEventBus {
         }
         let rec = conn.query_row(
             "SELECT d.card_id, d.packet_offset, d.mission_id, d.channel, d.priority,
-                    d.status, d.snoozed_until, d.created_at, d.answered_at, p.payload_json
+                    COALESCE(d.pinned, 0), d.status, d.snoozed_until, d.created_at,
+                    d.answered_at, p.payload_json
              FROM decisions d
              JOIN packets p ON p.offset = d.packet_offset
              WHERE d.card_id = ?1",
             params![card_id],
             |r| {
-                let pj: String = r.get(9)?;
+                let pj: String = r.get(10)?;
                 let payload: Value = serde_json::from_str(&pj).unwrap_or(Value::Null);
                 let title = payload
                     .get("title")
@@ -982,10 +1196,58 @@ impl EventBus for SqliteEventBus {
                     mission_id: r.get(2)?,
                     channel: r.get(3)?,
                     priority: r.get(4)?,
-                    status: r.get(5)?,
-                    snoozed_until: r.get(6)?,
-                    created_at: r.get(7)?,
-                    answered_at: r.get(8)?,
+                    pinned: r.get::<_, i32>(5)? != 0,
+                    priority_score: 0,
+                    status: r.get(6)?,
+                    snoozed_until: r.get(7)?,
+                    created_at: r.get(8)?,
+                    answered_at: r.get(9)?,
+                    title,
+                    payload,
+                })
+            },
+        )?;
+        Ok(rec)
+    }
+
+    fn pin_decision(&self, card_id: &str, pinned: bool) -> Result<DecisionRecord> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let val = if pinned { 1i32 } else { 0i32 };
+        let updated = conn.execute(
+            "UPDATE decisions SET pinned = ?1 WHERE card_id = ?2",
+            params![val, card_id],
+        )?;
+        if updated == 0 {
+            anyhow::bail!("decision card '{}' not found", card_id);
+        }
+        let rec = conn.query_row(
+            "SELECT d.card_id, d.packet_offset, d.mission_id, d.channel, d.priority,
+                    COALESCE(d.pinned, 0), d.status, d.snoozed_until, d.created_at,
+                    d.answered_at, p.payload_json
+             FROM decisions d
+             JOIN packets p ON p.offset = d.packet_offset
+             WHERE d.card_id = ?1",
+            params![card_id],
+            |r| {
+                let pj: String = r.get(10)?;
+                let payload: Value = serde_json::from_str(&pj).unwrap_or(Value::Null);
+                let title = payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(untitled decision)")
+                    .to_string();
+                Ok(DecisionRecord {
+                    card_id: r.get(0)?,
+                    packet_offset: r.get(1)?,
+                    mission_id: r.get(2)?,
+                    channel: r.get(3)?,
+                    priority: r.get(4)?,
+                    pinned: r.get::<_, i32>(5)? != 0,
+                    priority_score: 0,
+                    status: r.get(6)?,
+                    snoozed_until: r.get(7)?,
+                    created_at: r.get(8)?,
+                    answered_at: r.get(9)?,
                     title,
                     payload,
                 })
@@ -1271,6 +1533,21 @@ pub fn run(action: BusAction) -> Result<i32> {
             }
             Ok(0)
         }
+        BusAction::Pin(args) => {
+            let dec = bus.pin_decision(&args.card_id, !args.unpin)?;
+            let _ = bus.export_summary(&hub_dir, now);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&dec)?);
+            } else {
+                println!(
+                    "{} {} (mission={}).",
+                    if dec.pinned { "Pinned" } else { "Unpinned" },
+                    dec.card_id,
+                    dec.mission_id
+                );
+            }
+            Ok(0)
+        }
         BusAction::ExportSummary(args) => {
             let (path, summary) = bus.export_summary(&hub_dir, now)?;
             if args.json {
@@ -1480,5 +1757,63 @@ mod tests {
         let expired = bus.expire_stale_decisions("ask:", &active).unwrap();
         assert_eq!(expired, 1);
         assert!(bus.open_decisions(None, false, now_epoch()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn priority_scoring_pinning_and_p0_p1_notification_filter() {
+        let mut cfg = ConductorConfig::default();
+        cfg.channel_boosts.insert("pilot".into(), 50);
+
+        let now = 100_000;
+        let s_p0 = compute_decision_score(0, now, false, "incidents", &[], &cfg, now);
+        let s_p3_old = compute_decision_score(3, now - 100 * 3600, false, "ideas", &[], &cfg, now);
+        let s_p3_pinned = compute_decision_score(3, now, true, "ideas", &[], &cfg, now);
+        assert!(s_p0 > s_p3_old, "age cap must prevent P3 from jumping P0");
+        assert!(s_p3_pinned > s_p0, "manual pin must top the queue");
+
+        let tmp = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&tmp.path().join("bus.db")).unwrap();
+        let p3 = bus
+            .publish(NewPacket {
+                topic: "decisions".into(),
+                partition_key: "IDEA-1".into(),
+                parent_id: None,
+                correlation_id: None,
+                kind: "decision".into(),
+                schema_version: 1,
+                priority: 3,
+                channel: Some("ideas".into()),
+                tags: vec![],
+                payload: json!({"title": "Low priority idea"}),
+            })
+            .unwrap();
+        let p1 = bus
+            .publish(NewPacket {
+                topic: "decisions".into(),
+                partition_key: "PR-42".into(),
+                parent_id: None,
+                correlation_id: None,
+                kind: "decision".into(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some("pr-reviews".into()),
+                tags: vec![],
+                payload: json!({"title": "Review PR #42"}),
+            })
+            .unwrap();
+        bus.pin_decision(&p3.id, true).unwrap();
+        let open = bus.open_decisions(None, false, now_epoch()).unwrap();
+        assert_eq!(open[0].card_id, p3.id);
+        assert!(open[0].pinned);
+
+        // Notification filter selects P0/P1 only, skipping P3 even when pinned, and honours cooldown
+        let mut last = BTreeMap::new();
+        let n1 = select_notifiable_decisions(&open, &last, &cfg, now);
+        assert_eq!(n1.len(), 1);
+        assert_eq!(n1[0].card_id, p1.id);
+
+        last.insert("PR-42".into(), (now - 100, 1));
+        let n2 = select_notifiable_decisions(&open, &last, &cfg, now);
+        assert!(n2.is_empty());
     }
 }

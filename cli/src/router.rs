@@ -1880,6 +1880,15 @@ pub fn run(action: RouterAction) -> anyhow::Result<i32> {
                         &config_dir.join("hub"),
                         now,
                     );
+                    if let Ok(open) = crate::bus::EventBus::open_decisions(&bus, None, false, now) {
+                        let cond_cfg = crate::bus::ConductorConfig::load(&config_dir);
+                        let _ = crate::bus::notify_high_priority_decisions(
+                            &open,
+                            &state_root.join("conductor"),
+                            &cond_cfg,
+                            now,
+                        );
+                    }
                 }
                 for ev in events.iter().take(3) {
                     if crate::llm::shadow_eval_router_event(

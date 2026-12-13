@@ -44,6 +44,10 @@ decknix bus answer pkt_0123456789abcdef --choice promote --note "staging verifie
 # Defer / snooze one card without blocking other cards
 decknix bus defer pkt_0123456789abcdef --until 2h
 
+# Pin / unpin a card to the top of the priority queue (`!` in *Conductor*)
+decknix bus pin pkt_0123456789abcdef
+decknix bus pin pkt_0123456789abcdef --unpin
+
 # Poll packets with independent consumer-group offsets
 decknix bus poll --group shepherd-worker --topic decisions.answers --commit --json
 
@@ -53,3 +57,7 @@ decknix bus history acme/widgets#42
 # Force-export the atomic Emacs summary projection
 decknix bus export-summary
 ```
+
+## Priority Engine & macOS Notifications (Slice 3)
+
+Open decisions sort deterministically by `priority_score`: `P0=1000`, `P1=700`, `P2=400`, `P3=100`, plus `+10/hr` age boost (capped at `+200`), `+5000` when manually pinned (`decknix bus pin`), and optional per-channel/per-tag boosts in `~/.config/decknix/conductor.toml`. When Emacs is not frontmost, `P0` and `P1` decisions emit grouped macOS Notification Centre alerts (15-minute cooldown per mission; `P0` escalations break cooldown; `P2`/`P3` stay quiet inside Emacs).

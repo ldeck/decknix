@@ -44,7 +44,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 3: 3-Pane `*Conductor*` Emacs Workbench, Priority Engine & P0/P1 Notifications (`deckmacs` + `decknix`)
+## Slice 3: 3-Pane `*Conductor*` Emacs Workbench, Priority Engine & P0/P1 Notifications (`deckmacs` + `decknix`) ✓
+
+- **Status:** **Completed** (`deckmacs-conductor.el` 3-pane `*Conductor*` workbench toggled via `C-c A d` + `deckmacs-conductor-test.el` including 50-card render benchmark; `compute_decision_score`, `decknix bus pin`, `ConductorConfig` (`conductor.toml`), and `P0`/`P1`-only `notify_high_priority_decisions` with 15m per-mission cooldown in `cli/src/bus.rs` & `cli/src/router.rs`).
 **Goal:** Discord-like keyboard-first Emacs command centre replacing direct agent-shell babysitting.
 - **Changes:**
   - `deckmacs-conductor.el` (`C-c A C` global toggle):

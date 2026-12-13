@@ -35,9 +35,12 @@ Opened via `M-x deckmacs-token-usage` (or pressing `RET` on the sidebar `Tokens`
 - Aggregates real-time quota windows, 24-hour and 7-day token spend across every configured AI provider (`Claude` `✻`, `Codex` ``, `Antigravity` ``, `Vertex AI` ``, and local `decknix-llm` ``).
 - In the sidebar `Tokens` section, press `TAB` on any provider row to expand per-harness/model/thinking breakdowns (and on `decknix local · v0` to inspect per-task shadow evaluation confidence and example counts from `~/.config/decknix/hub/llm-confidence.json`).
 
-## 6. `*Decisions*` Unified DecisionCard Inbox (`deckmacs-decisions.el`)
+## 6. `*Conductor*` 3-Pane Workbench (`C-c A d`) & `*Decisions*` Inbox (`C-c A D`)
 
-Opened via `M-x deckmacs-decisions` (or clicking / pressing `RET` on the `⚑ Decisions` sidebar badge):
-- Reads `~/.config/decknix/hub/conductor-summary.json` (zero subprocesses on paint, cached by `mtime`) populated automatically by `decknix router tick` from live `CHOOSE ONE` prompts and human-gated router events (`kargo.prd_ready`, `kargo.stage_failed`, `pr.approved_with_comments`, `lane.blocked_turn`).
-- Displays cards sorted `P0` through `P3` with numbered options (`[1]..[9]`, `[recommended]`, `[confirm]`).
-- Press `1`–`9` (or `a` reply, `e` edit) to dispatch **that single card immediately** asynchronously via `decknix bus answer`, `d`/`z` to defer/snooze without blocking other cards, `j` to jump to the originating live session, and `g` to refresh.
+- **3-Pane `*Conductor*` Workbench (`C-c A d` / `M-x deckmacs-conductor`, `deckmacs-conductor.el`):**
+  - Discord-style keyboard-first command centre toggling cleanly against your saved coding window layout (`q` or `C-c A d` restores your prior layout):
+    - **Left (`*Conductor: Channels*`):** `⚑ All` + every configured channel (`#incidents`, `#ships`, `#pr-reviews`, `#decisions`, etc.) with `P0`/`P1` count badges (`+` / `N` creates a channel).
+    - **Middle (`*Conductor: Queue*`):** priority-ranked DecisionCards (`P0`–`P3`, age boost, `★` manual pin via `!`, `/` filter by text/tag/priority, `C` clear filter).
+    - **Right (`*Conductor: Detail*`):** full card context, numbered options (`[1]..[9]`, `[recommended]`, `[confirm]`), and instant actions (`1`–`9` decide immediately, `a` custom reply, `e` edit text, `d`/`z` defer, `!` pin/unpin, `v` open `*PR Review*`, `J` jump to originating session, `TAB`/`S-TAB` cycle panes).
+- **Flat `*Decisions*` Inbox (`C-c A D` / `M-x deckmacs-decisions`, `deckmacs-decisions.el`):**
+  - Also opened by clicking or pressing `RET` on the `⚑ Decisions` sidebar badge. Reads `~/.config/decknix/hub/conductor-summary.json` (zero subprocesses on paint, mtime-cached).

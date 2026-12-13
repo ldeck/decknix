@@ -546,6 +546,8 @@ recommended-model-by-task table and the per-purpose
 | `M-x decknix-task-journey` | Open `*Task Journey*` end-to-end ticket, session, PR, and deploy timeline |
 | `M-x decknix-session-board` | Open `*Session Board*` multi-session command centre |
 | `M-x deckmacs-token-usage` (or `RET` on sidebar `Tokens`) | Open `*Token Usage*` multi-provider and local LLM dashboard |
+| `C-c A d` (`M-x deckmacs-conductor`) | Toggle 3-pane `*Conductor*` workbench (Channels · Queue · Detail; `1`–`9` decide, `!` pin, `d`/`z` defer, `/` filter) |
+| `C-c A D` (`M-x deckmacs-decisions`) | Open flat `*Decisions*` immediate-dispatch inbox (also via sidebar `⚑ Decisions` badge) |
 
 ## Help
 
