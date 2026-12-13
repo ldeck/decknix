@@ -24,6 +24,7 @@ mod router;
 mod llm;
 mod inputs;
 mod bus;
+mod pipeline;
 mod secrets;
 
 // 1. Static Core Commands
@@ -140,6 +141,11 @@ enum Commands {
     Bus {
         #[command(subcommand)]
         action: bus::BusAction,
+    },
+    /// Declarative Phased Pipeline DAG Engine (fan-out, barrier joins, bounded loops, human gates, Mermaid overview)
+    Pipeline {
+        #[command(subcommand)]
+        action: pipeline::PipelineAction,
     },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
@@ -2843,6 +2849,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Bus { action }) => {
             let code = bus::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Pipeline { action }) => {
+            let code = pipeline::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }

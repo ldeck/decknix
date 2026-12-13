@@ -61,3 +61,27 @@ decknix bus export-summary
 ## Priority Engine & macOS Notifications (Slice 3)
 
 Open decisions sort deterministically by `priority_score`: `P0=1000`, `P1=700`, `P2=400`, `P3=100`, plus `+10/hr` age boost (capped at `+200`), `+5000` when manually pinned (`decknix bus pin`), and optional per-channel/per-tag boosts in `~/.config/decknix/conductor.toml`. When Emacs is not frontmost, `P0` and `P1` decisions emit grouped macOS Notification Centre alerts (15-minute cooldown per mission; `P0` escalations break cooldown; `P2`/`P3` stay quiet inside Emacs).
+
+## Declarative Phased Pipeline DAG Engine (`decknix pipeline`, Slice 4)
+
+Multi-phase workflows run deterministically outside any LLM context window from built-in or user TOML/JSON templates (`~/.config/decknix/pipelines/*.toml`, `/etc/decknix/pipelines/*.toml`). Built-in templates: `pr-delivery`, `bot-pr-ship`, `multi-model-review`, `multi-repo-rollout`.
+
+```bash
+# List available templates
+decknix pipeline templates
+
+# Start a mission DAG (sequential, parallel fan-out, quorum fan-in, bounded loops, human gates)
+decknix pipeline start acme/widgets#42 --template pr-delivery --title "Add feature" --channel ships
+
+# Inspect status, phase bar, and emit Mermaid flowchart source
+decknix pipeline list
+decknix pipeline status acme/widgets#42
+decknix pipeline mermaid                  # full portfolio overview flowchart
+decknix pipeline mermaid acme/widgets#42  # single-mission Phase DAG flowchart
+
+# Advance, retry/escalate, amend mid-flight, or abort
+decknix pipeline advance acme/widgets#42 --phase implement --artifacts '{"sha":"abc1234"}'
+decknix pipeline fail    acme/widgets#42 --phase bot-settle --reason "2 review comments"
+decknix pipeline amend   acme/widgets#42 --phase lint --note "apply updated rules"
+decknix pipeline abort   acme/widgets#42 --reason "superseded"
+```

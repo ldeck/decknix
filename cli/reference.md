@@ -30,6 +30,7 @@ Commands:
   llm                 Continuous local LLM distillation, corpus harvesting, and shadow confidence tracking
   inputs              Inspect flake input drift vs upstream and run policy-driven lockfile updates (`live`, `scheduled`, `notify`, `pinned`)
   bus                 Agent Conductor local EventBus (Kafka-shaped SQLite WAL topics, threads, channels & DecisionCards)
+  pipeline            Declarative Phased Pipeline DAG Engine (fan-out, barrier joins, bounded loops, human gates, Mermaid overview)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -2183,6 +2184,238 @@ Options:
       --json
           Output JSON to stdout as well
 
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline`
+
+```text
+Declarative Phased Pipeline DAG Engine (fan-out, barrier joins, bounded loops, human gates, Mermaid overview)
+
+Usage: decknix pipeline <COMMAND>
+
+Commands:
+  templates  List available pipeline templates (built-in + ~/.config/decknix/pipelines/*.toml)
+  start      Start a new mission pipeline instance from a template
+  list       List active (and optionally completed/aborted) pipeline missions
+  status     Show detailed status, phase bar, and artifacts for a mission
+  advance    Mark a phase completed (optionally attaching JSON artifacts) and advance the DAG
+  fail       Record a phase failure (triggers bounded retry/fix loop or escalates a DecisionCard)
+  amend      Amend an active mission mid-flight, rewinding from a specific phase onward
+  abort      Abort an active mission cleanly
+  mermaid    Emit Mermaid flowchart source for one mission or the full in-flight portfolio
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline templates`
+
+```text
+List available pipeline templates (built-in + ~/.config/decknix/pipelines/*.toml)
+
+Usage: decknix pipeline templates [OPTIONS]
+
+Options:
+      --json
+
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline start`
+
+```text
+Start a new mission pipeline instance from a template
+
+Usage: decknix pipeline start [OPTIONS] <MISSION_ID>
+
+Arguments:
+  <MISSION_ID>
+          Unique mission ID (e.g. ORG-123, acme/widgets#42)
+
+Options:
+      --template <TEMPLATE>
+          Pipeline template name (e.g. pr-delivery, bot-pr-ship, multi-model-review, multi-repo-rollout)
+
+          [default: pr-delivery]
+
+      --title <TITLE>
+          Optional human-readable mission title
+
+          [default: ""]
+
+      --channel <CHANNEL>
+          Optional channel for human_gate DecisionCards (default: ships)
+
+          [default: ships]
+
+      --parent <PARENT>
+          Optional parent mission ID (for hierarchical sub-conductors)
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline list`
+
+```text
+List active (and optionally completed/aborted) pipeline missions
+
+Usage: decknix pipeline list [OPTIONS]
+
+Options:
+      --all
+          Include completed and aborted pipelines
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline status`
+
+```text
+Show detailed status, phase bar, and artifacts for a mission
+
+Usage: decknix pipeline status [OPTIONS] <MISSION_ID>
+
+Arguments:
+  <MISSION_ID>
+          Mission ID
+
+Options:
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline advance`
+
+```text
+Mark a phase completed (optionally attaching JSON artifacts) and advance the DAG
+
+Usage: decknix pipeline advance [OPTIONS] --phase <PHASE> <MISSION_ID>
+
+Arguments:
+  <MISSION_ID>
+          Mission ID
+
+Options:
+      --phase <PHASE>
+          Phase ID to mark completed
+
+      --artifacts <ARTIFACTS>
+          Optional JSON artifact object produced by this phase
+
+          [default: {}]
+
+      --choice <CHOICE>
+          Optional choice label when resolving a `human_gate` phase
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline fail`
+
+```text
+Record a phase failure (triggers bounded retry/fix loop or escalates a DecisionCard)
+
+Usage: decknix pipeline fail [OPTIONS] --phase <PHASE> --reason <REASON> <MISSION_ID>
+
+Arguments:
+  <MISSION_ID>
+          Mission ID
+
+Options:
+      --phase <PHASE>
+          Phase ID that failed
+
+      --reason <REASON>
+          Failure summary / reason
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline amend`
+
+```text
+Amend an active mission mid-flight, rewinding from a specific phase onward
+
+Usage: decknix pipeline amend [OPTIONS] --phase <PHASE> --note <NOTE> <MISSION_ID>
+
+Arguments:
+  <MISSION_ID>
+          Mission ID
+
+Options:
+      --phase <PHASE>
+          Phase ID to rewind and re-enter (downstream phases reset to pending)
+
+      --note <NOTE>
+          Amendment instructions attached to the mission thread
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline abort`
+
+```text
+Abort an active mission cleanly
+
+Usage: decknix pipeline abort [OPTIONS] <MISSION_ID>
+
+Arguments:
+  <MISSION_ID>
+          Mission ID
+
+Options:
+      --reason <REASON>
+          Reason for aborting
+
+          [default: "aborted by operator"]
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix pipeline mermaid`
+
+```text
+Emit Mermaid flowchart source for one mission or the full in-flight portfolio
+
+Usage: decknix pipeline mermaid [MISSION_ID]
+
+Arguments:
+  [MISSION_ID]
+          Optional mission ID (omit for full in-flight portfolio overview)
+
+Options:
   -h, --help
           Print help
 ```

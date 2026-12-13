@@ -26,7 +26,8 @@ The `decknix` CLI is a Rust binary that manages your system configuration, flake
 
 ### AI Orchestration & Local LLM
 - `decknix session` (alias `s`): find, create, resume, message, watch, spawn, and retire agent sessions
-- `decknix bus`: Kafka-shaped local SQLite WAL EventBus for Agent Conductor topics, channels, threads, and DecisionCards (`publish`, `poll`, `history`, `channels`, `decisions`, `answer`, `defer`, `export-summary`)
+- `decknix bus`: Kafka-shaped local SQLite WAL EventBus for Agent Conductor topics, channels, threads, and DecisionCards (`publish`, `poll`, `history`, `channels`, `decisions`, `answer`, `defer`, `pin`, `export-summary`)
+- `decknix pipeline`: declarative Phased Pipeline DAG Engine (`templates`, `start`, `list`, `status`, `advance`, `fail`, `amend`, `abort`, `mermaid`)
 - `decknix router`: model-free event router for role-specialised lanes (`status`, `tick`, `summary`, `ack`, `acks`, `daemon`)
 - `decknix llm`: Apple Silicon MLX LoRA distillation, corpus harvesting, serving, and shadow evaluation (`harvest`, `train`, `serve`, `shadow-eval`, `status`)
 

@@ -480,6 +480,10 @@ pub struct ConductorSummary {
     pub p1_count: usize,
     pub channels: Vec<ChannelSummary>,
     pub decisions: Vec<DecisionRecord>,
+    #[serde(default)]
+    pub pipelines: Vec<crate::pipeline::PipelineSummary>,
+    #[serde(default)]
+    pub portfolio_mermaid: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,9 +733,26 @@ impl SqliteEventBus {
         })
     }
 
-    pub fn build_summary(&self, now: i64) -> Result<ConductorSummary> {
+    pub fn with_conn<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        f(&conn)
+    }
+
+    pub fn build_summary_with_hub(&self, hub_dir: Option<&Path>, now: i64) -> Result<ConductorSummary> {
         let channels = self.list_channels()?;
         let decisions = self.open_decisions(None, false, now)?;
+        let instances = crate::pipeline::list_instances(self, false).unwrap_or_default();
+        let pipelines: Vec<crate::pipeline::PipelineSummary> = instances
+            .iter()
+            .map(crate::pipeline::summarize_instance)
+            .collect();
+        let router_json: Option<Value> = hub_dir
+            .and_then(|d| fs::read_to_string(d.join("pipeline.json")).ok())
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let portfolio_mermaid = crate::pipeline::portfolio_to_mermaid(&instances, router_json.as_ref());
         let mut p0 = 0usize;
         let mut p1 = 0usize;
         let mut by_ch: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
@@ -783,12 +804,14 @@ impl SqliteEventBus {
             p1_count: p1,
             channels: ch_summaries,
             decisions,
+            pipelines,
+            portfolio_mermaid,
         })
     }
 
     pub fn export_summary(&self, hub_dir: &Path, now: i64) -> Result<(PathBuf, ConductorSummary)> {
         fs::create_dir_all(hub_dir)?;
-        let summary = self.build_summary(now)?;
+        let summary = self.build_summary_with_hub(Some(hub_dir), now)?;
         let dest = hub_dir.join("conductor-summary.json");
         let tmp = hub_dir.join(format!(".conductor-summary.json.tmp.{}", std::process::id()));
         fs::write(&tmp, serde_json::to_string_pretty(&summary)?)?;

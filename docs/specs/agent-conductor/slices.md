@@ -59,7 +59,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 4: Declarative Phased Pipeline DAG Engine (`decknix` + `deckmacs`)
+## Slice 4: Declarative Phased Pipeline DAG Engine (`decknix` + `deckmacs`) ✓
+
+- **Status:** **Completed** (`cli/src/pipeline.rs` implementing TOML/JSON + 4 built-in templates [`pr-delivery`, `bot-pr-ship`, `multi-model-review`, `multi-repo-rollout`], sequential stages, parallel fan-out, barrier/quorum fan-in, cross-mission `wait_for` barriers, bounded `on_fail_goto` retry loops with automatic `DecisionCard` escalation, zero-token `human_gate` phases, mid-flight `amend` rewind, clean `abort`, sub-conductors `parent_mission_id`, inline ASCII phase bars, and `pipeline_to_mermaid`/`portfolio_to_mermaid`; `deckmacs-conductor-overview.el` implementing `M` Portfolio Overview & `m` Mission DAG 2x PNG Mermaid views + `V` HTML canvas + inline phase bars in `*Conductor: Detail*`).
 **Goal:** Complex multi-phase work orchestrated deterministically outside any LLM context window.
 - **Changes:**
   - `cli/src/pipeline.rs`: TOML/JSON pipeline loader and Tier 0 event-driven DAG engine consuming `EventBus` packets.
