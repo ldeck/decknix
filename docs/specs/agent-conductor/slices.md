@@ -72,7 +72,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
 
 ---
 
-## Slice 5: Topic Composer & 3-Tier Hybrid Worker Pool (`decknix` + `deckmacs`)
+## Slice 5: Topic Composer & 3-Tier Hybrid Worker Pool (`decknix` + `deckmacs`) ✓
+
+- **Status:** **Completed** (`cli/src/conductor.rs` implementing `decknix conductor compose|tick|status|daemon`, 3-tier execution router [`cli:*` Tier 0, confidence-gated `local-llm:*` Tier 1 with safe shadow fallback, minimal-context `agent:ephemeral` Tier 2a, and `max_builders_per_repo = 1` `agent:warm-repo` Tier 2b], `Progress` packet logging with `session_id` + `log_path`, and Rust unit tests; `deckmacs-conductor.el` adding `c` `*Conductor Compose*` [`C-c C-c` immediate publish], `l` live `auto-revert-tail-mode` worker log tail, and `A`/`J` interactive `agent-shell` escape hatch + ERT tests).
 **Goal:** Fire directives into `#channels` anytime with zero waiting; route work to the cheapest capable tier.
 - **Changes:**
   - `c` in `*Conductor*` opens a lightweight directive composer (`C-c C-c` publishes `Directive` packet immediately and returns).

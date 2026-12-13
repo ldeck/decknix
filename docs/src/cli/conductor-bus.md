@@ -85,3 +85,24 @@ decknix pipeline fail    acme/widgets#42 --phase bot-settle --reason "2 review c
 decknix pipeline amend   acme/widgets#42 --phase lint --note "apply updated rules"
 decknix pipeline abort   acme/widgets#42 --reason "superseded"
 ```
+
+## Topic Composer & 3-Tier Hybrid Worker Pool (`decknix conductor`, Slice 5)
+
+Fire directives into any `#channel` at any time without waiting for an agent (`c` in `*Conductor*`), and route work automatically to the cheapest capable execution tier:
+- **Tier 0 (`cli:*`):** deterministic CLIs (`0` tokens).
+- **Tier 1 (`local-llm:<task>`):** local Apple Silicon MLX LoRA (`0` cloud tokens, gated on `server_online == true` and `mode == "ready"` [`>=95%`, `N>=30`] in `llm-confidence.json`; automatically falls back to Tier 2a while in `shadow`).
+- **Tier 2a (`agent:ephemeral`):** per-packet ACP worker given only minimal phase-scoped context (directive + upstream artifacts).
+- **Tier 2b (`agent:warm-repo`):** warm per-repo builder lane enforcing `max_builders_per_repo = 1`.
+
+```bash
+# Publish a directive immediately (optionally starting a pipeline template)
+decknix conductor compose --channel pilot --key ORG-88 --template pr-delivery --priority 1 --text "Add phone validation"
+
+# Inspect worker pool readiness & local LLM offload tiers
+decknix conductor status
+
+# Preview or run a worker dispatch pass (or run continuously)
+decknix conductor tick --dry-run
+decknix conductor tick
+decknix conductor daemon --interval 15
+```

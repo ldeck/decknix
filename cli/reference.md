@@ -31,6 +31,7 @@ Commands:
   inputs              Inspect flake input drift vs upstream and run policy-driven lockfile updates (`live`, `scheduled`, `notify`, `pinned`)
   bus                 Agent Conductor local EventBus (Kafka-shaped SQLite WAL topics, threads, channels & DecisionCards)
   pipeline            Declarative Phased Pipeline DAG Engine (fan-out, barrier joins, bounded loops, human gates, Mermaid overview)
+  conductor           Agent Conductor Topic Composer & 3-Tier Hybrid Worker Pool (CLI, local MLX, ephemeral/warm agents)
   pull-local-changes  Pull local changes to agent skills/commands back into repositories
   help
 
@@ -2416,6 +2417,119 @@ Arguments:
           Optional mission ID (omit for full in-flight portfolio overview)
 
 Options:
+  -h, --help
+          Print help
+```
+
+## `decknix conductor`
+
+```text
+Agent Conductor Topic Composer & 3-Tier Hybrid Worker Pool (CLI, local MLX, ephemeral/warm agents)
+
+Usage: decknix conductor <COMMAND>
+
+Commands:
+  compose  Publish a Directive packet into a channel immediately (optional pipeline start)
+  tick     Run one worker-routing pass over new directives and ready pipeline phases
+  status   Show Conductor worker pool readiness (local LLM tiers, active builders, queues)
+  daemon   Run the Conductor worker daemon continuously
+
+Options:
+  -h, --help
+          Print help
+```
+
+## `decknix conductor compose`
+
+```text
+Publish a Directive packet into a channel immediately (optional pipeline start)
+
+Usage: decknix conductor compose [OPTIONS] --key <KEY> --text <TEXT>
+
+Options:
+      --channel <CHANNEL>
+          Target channel name (e.g. pilot, ships, decknix, ideas)
+
+          [default: decisions]
+
+      --key <KEY>
+          Mission / thread partition key (e.g. ORG-123, acme/widgets#42)
+
+      --text <TEXT>
+          Directive text / instructions
+
+      --template <TEMPLATE>
+          Optional pipeline template to start alongside this directive
+
+      --repo <REPO>
+          Optional target repository slug (for warm-repo builder routing)
+
+      --priority <PRIORITY>
+          Priority tier: 0 (P0) .. 3 (P3)
+
+          [default: 2]
+
+      --tag <TAGS>
+          Tags (repeatable)
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix conductor tick`
+
+```text
+Run one worker-routing pass over new directives and ready pipeline phases
+
+Usage: decknix conductor tick [OPTIONS]
+
+Options:
+      --dry-run
+          Preview tier routing without executing workers or committing offsets
+
+      --limit <LIMIT>
+          Maximum work items to dispatch per tick
+
+          [default: 8]
+
+      --json
+          Output JSON
+
+  -h, --help
+          Print help
+```
+
+## `decknix conductor status`
+
+```text
+Show Conductor worker pool readiness (local LLM tiers, active builders, queues)
+
+Usage: decknix conductor status [OPTIONS]
+
+Options:
+      --json
+
+
+  -h, --help
+          Print help
+```
+
+## `decknix conductor daemon`
+
+```text
+Run the Conductor worker daemon continuously
+
+Usage: decknix conductor daemon [OPTIONS]
+
+Options:
+      --interval <INTERVAL>
+          Polling interval in seconds (minimum 5)
+
+          [default: 15]
+
   -h, --help
           Print help
 ```

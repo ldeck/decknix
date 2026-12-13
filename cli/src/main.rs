@@ -25,6 +25,7 @@ mod llm;
 mod inputs;
 mod bus;
 mod pipeline;
+mod conductor;
 mod secrets;
 
 // 1. Static Core Commands
@@ -146,6 +147,11 @@ enum Commands {
     Pipeline {
         #[command(subcommand)]
         action: pipeline::PipelineAction,
+    },
+    /// Agent Conductor Topic Composer & 3-Tier Hybrid Worker Pool (CLI, local MLX, ephemeral/warm agents)
+    Conductor {
+        #[command(subcommand)]
+        action: conductor::ConductorAction,
     },
     /// Pull local changes to agent skills/commands back into repositories
     PullLocalChanges {
@@ -2855,6 +2861,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Pipeline { action }) => {
             let code = pipeline::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Conductor { action }) => {
+            let code = conductor::run(action)?;
             if code != 0 {
                 std::process::exit(code);
             }
