@@ -95,11 +95,13 @@ decknix session dispatch off
 ```bash
 decknix session engines
 decknix session spawn --workspace ~/src/app --tag lane-07,team-a --engine workhorse --brief-file /tmp/lane-07.md
+decknix session spawn --workspace ~/src/app --tag lane-08,team-a --agent pi --model google-vertex/gemini-4-neon --thinking xhigh --brief-file /tmp/lane-08.md
+decknix session new --agent pi --model openai-codex/gpt-6.2-sol --thinking high -- "Review architecture"
 decknix session send lane-04,team-a --engine fast --notify -m "Rebase onto main and rerun lint"
 decknix session retire lane-07,team-a --reason "parser work merged"
 ```
 
-`decknix session engines` lists the configured engine rooms (`flagship` / `v12`, `fable` / `v10`, `workhorse` / `v8`, `fast` / `v6`, `vertex` / `v12-vertex`, `vertex-fast` / `v6-vertex`, `utility` / `v4`, `codex` / `v10-codex`, `codex-fast`, `local` / `v0`) alongside live quota usage. Passing `--engine <tier>` to `spawn` launches the lane on that provider and model; passing `--engine <tier>` to `send` switches a warm lane's model in place over ACP before delivering the prompt.
+`decknix session engines` lists the configured engine rooms (`flagship` / `v12`, `fable` / `v10`, `workhorse` / `v8`, `fast` / `v6`, `vertex` / `v12-vertex`, `vertex-fast` / `v6-vertex`, `utility` / `v4`, `codex` / `v10-codex`, `codex-fast`, `local` / `v0`) alongside live quota usage. Passing `--engine <tier>` to `spawn` launches the lane on that provider and model; for Pi sessions, `--thinking <off|minimal|low|medium|high|xhigh>` (or a `:thinking` suffix on `--model`) selects the exact thinking level over ACP `session/set_mode`. Interactively in Emacs (`C-c A n`), selecting `pi` prompts for both **Pi model** (from `~/.pi/agent/settings.json` `enabledModels`) and **Pi thinking level** (prefix `C-u C-c A n` skips prompts and uses defaults). Passing `--engine <tier>` to `send` switches a warm lane's model in place over ACP before delivering the prompt.
 
 `spawn` is idempotent, so re-running it is always safe:
 

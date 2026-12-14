@@ -46,9 +46,16 @@ const MAX_REASON_CHARS: usize = 300;
 /// (`decknix-agent-dispatch-agent-providers`; `claude` is `claude-code`).
 pub const SPAWN_AGENTS: &[&str] = &["claude", "auggie", "pi"];
 
+pub const PI_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh"];
+
 pub fn spawn_agent_refusal(agent: &str) -> Option<String> {
     (!SPAWN_AGENTS.contains(&agent))
         .then(|| format!("unknown agent {:?}; use one of: {}", agent, SPAWN_AGENTS.join(", ")))
+}
+
+pub fn spawn_thinking_refusal(thinking: &str) -> Option<String> {
+    (!PI_THINKING_LEVELS.contains(&thinking))
+        .then(|| format!("unknown thinking level {:?}; use one of: {}", thinking, PI_THINKING_LEVELS.join(", ")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -280,6 +287,7 @@ pub struct SpawnSpec {
     pub name: Option<String>,
     pub model: Option<String>,
     pub mode: Option<String>,
+    pub thinking: Option<String>,
     pub resume_session_id: Option<String>,
     pub queue: bool,
     pub ttl: i64,
@@ -327,6 +335,9 @@ pub fn build_spawn_request(id: &str, spec: &SpawnSpec, now: i64) -> Result<Value
     if let Some(why) = spec.agent.as_deref().and_then(spawn_agent_refusal) {
         bail!(why);
     }
+    if let Some(why) = spec.thinking.as_deref().and_then(spawn_thinking_refusal) {
+        bail!(why);
+    }
     let mut req = json!({
         "v": 3,
         "id": id,
@@ -343,6 +354,7 @@ pub fn build_spawn_request(id: &str, spec: &SpawnSpec, now: i64) -> Result<Value
     insert_opt(o, "name", &spec.name);
     insert_opt(o, "model", &spec.model);
     insert_opt(o, "mode", &spec.mode);
+    insert_opt(o, "thinking", &spec.thinking);
     insert_opt(o, "resume_session_id", &spec.resume_session_id);
     if spec.queue {
         o.insert("queue".into(), json!(true));
@@ -614,6 +626,7 @@ pub fn cmd_spawn(
     name: Option<String>,
     model: Option<String>,
     mode: Option<String>,
+    thinking: Option<String>,
     brief_file: Option<String>,
     stdin: bool,
     brief_args: Vec<String>,
@@ -737,6 +750,7 @@ pub fn cmd_spawn(
         name,
         model,
         mode,
+        thinking,
         resume_session_id: resume.clone(),
         queue,
         ttl,
@@ -1074,6 +1088,21 @@ mod tests {
         assert_eq!(r["from"], json!(OTHER));
         assert!(r.get("resume_session_id").is_none());
         assert!(r.get("model").is_none());
+    }
+
+    #[test]
+    fn spawn_request_validates_and_emits_pi_thinking_level() {
+        let mut s = spawn_spec();
+        s.agent = Some("pi".into());
+        s.model = Some("google-vertex/gemini-4-neon".into());
+        s.thinking = Some("xhigh".into());
+        let r = build_spawn_request(RID, &s, 1000).unwrap();
+        assert_eq!(r["agent"], json!("pi"));
+        assert_eq!(r["model"], json!("google-vertex/gemini-4-neon"));
+        assert_eq!(r["thinking"], json!("xhigh"));
+
+        s.thinking = Some("turbo".into());
+        assert!(build_spawn_request(RID, &s, 1000).is_err());
     }
 
     #[test]

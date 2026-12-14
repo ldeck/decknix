@@ -190,6 +190,9 @@ pub enum SessionAction {
         /// Permission/session mode (e.g. Claude `auto` or `bypassPermissions`)
         #[arg(long)]
         mode: Option<String>,
+        /// Thinking level for Pi sessions (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`)
+        #[arg(long)]
+        thinking: Option<String>,
         /// Read the brief (the first message) from a file
         #[arg(long)]
         brief_file: Option<String>,
@@ -361,6 +364,9 @@ pub enum SessionAction {
         /// Per-conversation model override
         #[arg(long)]
         model: Option<String>,
+        /// Thinking level for Pi sessions (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`)
+        #[arg(long)]
+        thinking: Option<String>,
         /// Print the resolved command instead of exec-ing it
         #[arg(long, short = 'n')]
         print: bool,
@@ -427,9 +433,9 @@ pub fn run(action: SessionAction) -> Result<()> {
             exit_with(session_msg::cmd_send(&target, message, message_file, stdin, &when, ttl, from, reason, engine, model, notify, wait_receipt, force, json))
         }
         SessionAction::Spawn {
-            workspace, tags, engine, agent, name, model, mode, brief_file, stdin, queue, no_resume, wait, ttl, from, json, brief,
+            workspace, tags, engine, agent, name, model, mode, thinking, brief_file, stdin, queue, no_resume, wait, ttl, from, json, brief,
         } => exit_with(session_lifecycle::cmd_spawn(
-            &workspace, tags, agent, engine, name, model, mode, brief_file, stdin, brief, queue, no_resume, wait, &ttl, from, json,
+            &workspace, tags, agent, engine, name, model, mode, thinking, brief_file, stdin, brief, queue, no_resume, wait, &ttl, from, json,
         )),
         SessionAction::Retire { target, reason, force, wait, json } => {
             exit_with(session_lifecycle::cmd_retire(&target, reason, force, wait, json))
@@ -446,8 +452,8 @@ pub fn run(action: SessionAction) -> Result<()> {
         SessionAction::Resume { id, agent, tags, last, workspace, all, print } => {
             cmd_resume(&paths, &agent, id, tags, last, workspace, all, print)
         }
-        SessionAction::New { agent, tags, workspace, model, print, prompt } => {
-            cmd_new(&paths, &agent, tags, workspace, model, print, prompt)
+        SessionAction::New { agent, tags, workspace, model, thinking, print, prompt } => {
+            cmd_new(&paths, &agent, tags, workspace, model, thinking, print, prompt)
         }
         SessionAction::Tag { id, agent, add, remove } => cmd_tag(&paths, &agent, id, add, remove),
         SessionAction::LinkPr { session, url, agent, added } => cmd_link_pr(&paths, &agent, &session, &url, &added),
@@ -1594,14 +1600,30 @@ fn cmd_new(
     tags: Vec<String>,
     workspace: Option<String>,
     model: Option<String>,
+    thinking: Option<String>,
     print: bool,
     prompt: Vec<String>,
 ) -> Result<()> {
+    if let Some(why) = thinking.as_deref().and_then(session_lifecycle::spawn_thinking_refusal) {
+        bail!(why);
+    }
     let provider = one_provider(agent)?;
     let ws = resolve_workspace(&workspace)?;
     let prompt_str = prompt.join(" ");
     let prompt_opt = if prompt_str.is_empty() { None } else { Some(prompt_str.as_str()) };
-    let plan = provider.new_cmd(&ws, model.as_deref(), prompt_opt);
+    let mut plan = provider.new_cmd(&ws, model.as_deref(), prompt_opt);
+    if agent == "pi" {
+        if let Some(ref th) = thinking {
+            // Insert `--thinking <level>` before the positional prompt (if any)
+            let insert_at = if prompt_opt.is_some() && !plan.args.is_empty() {
+                plan.args.len() - 1
+            } else {
+                plan.args.len()
+            };
+            plan.args.insert(insert_at, th.clone());
+            plan.args.insert(insert_at, "--thinking".into());
+        }
+    }
 
     // Pre-tag only when the provider gave us a session id AND we have a prompt to key.
     if !tags.is_empty() {

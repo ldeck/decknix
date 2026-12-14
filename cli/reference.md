@@ -536,6 +536,9 @@ Options:
       --mode <MODE>
           Permission/session mode (e.g. Claude `auto` or `bypassPermissions`)
 
+      --thinking <THINKING>
+          Thinking level for Pi sessions (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`)
+
       --brief-file <BRIEF_FILE>
           Read the brief (the first message) from a file
 
@@ -877,6 +880,9 @@ Options:
 
       --model <MODEL>
           Per-conversation model override
+
+      --thinking <THINKING>
+          Thinking level for Pi sessions (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`)
 
   -n, --print
           Print the resolved command instead of exec-ing it
