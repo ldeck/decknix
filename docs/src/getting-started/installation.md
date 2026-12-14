@@ -8,26 +8,35 @@ This guide walks you through setting up decknix on a fresh or existing macOS sys
 - Administrator access (the installer uses `sudo` to back up `/etc` shell files and to activate nix-darwin)
 - ~10GB disk space for the Nix store
 
-## Option 1: Fresh Install (Recommended)
+## Option 1: Tiered Install (Recommended)
 
-Run the bootstrap script:
+Run the idempotent v2 installer (safe to run on a fresh Mac or re-run later to check/upgrade; `bin/bootstrap.sh` delegates directly to `bin/install.sh`):
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/ldeck/decknix/main/bin/bootstrap.sh)"
+bash <(curl -fsSL https://raw.githubusercontent.com/ldeck/decknix/main/bin/install.sh)
 ```
 
-The script (`bin/bootstrap.sh`) runs these steps:
+Useful flags:
 
-1. **Choose a version.** Prompts for a git ref of decknix (default `main`).
-2. **Install Nix**, if `nix` is not already on `PATH`. You choose an installer:
-   1. the Nix community installer (a fork of the Determinate Systems installer), with your user added to `trusted-users`. This is the default and the one decknix is tested with;
-   2. the official Nix installer;
-   3. the Determinate Systems installer.
-3. **Pre-flight.** Moves any real (non-symlink) `/etc/nix/nix.conf`, `/etc/zshenv`, `/etc/zshrc` and `/etc/bashrc` aside to `<file>.before-decknix.<timestamp>` with `sudo`, so nix-darwin can manage them.
-4. **Initialise** `~/.config/decknix/` from the flake template (if it has no `flake.nix` yet) and write `settings.nix` after prompting for username, hostname and role.
-5. **Activate** with `sudo nix run nix-darwin -- switch --flake .#default --impure` (or `darwin-rebuild switch` on a re-run).
+```bash
+# Preview the exact adoption plan without changing anything
+bash <(curl -fsSL https://raw.githubusercontent.com/ldeck/decknix/main/bin/install.sh) --dry-run
 
-Re-running the script on an installed machine skips the phases that are already done.
+# Pick a specific tier (0=Nix only, 1=CLI/shell, 2=+AI, 3=+workstation, 4=+deckmacs, 5=+Agent Shell/Conductor)
+bash <(curl -fsSL https://raw.githubusercontent.com/ldeck/decknix/main/bin/install.sh) --tier 2 --yes
+
+# Onboard with an organisation overlay flake
+bash <(curl -fsSL https://raw.githubusercontent.com/ldeck/decknix/main/bin/install.sh) --org github:my-org/my-org-config
+
+# Cleanly remove a tier or the full decknix system
+bash <(curl -fsSL https://raw.githubusercontent.com/ldeck/decknix/main/bin/install.sh) --uninstall --all
+```
+
+What `bin/install.sh` does:
+
+1. **Stage 1 (Tier 0: Nix + flakes):** installs upstream Nix via the Determinate installer (skipped if Nix is already present) and ensures experimental `nix-command flakes` are enabled. On Linux or with `--tier 0`, stops cleanly here.
+2. **Stage 2 (`decknix install`):** detects any existing install (never clobbering `flake.nix` or `local/`), prompts for your adoption tier and optional org components, displays a transparent **plan screen** (files, backups, LaunchAgents, secrets), writes `~/.config/decknix/adoption.toml` + `flake.nix` (adding `inputs.deckmacs` only at Tier 4+), and activates cleanly.
+3. **Verify:** run `decknix doctor` and `decknix login --status` (or `decknix doctor --leftovers` after an uninstall).
 
 ### Non-interactive install
 

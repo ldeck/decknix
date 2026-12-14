@@ -7,9 +7,19 @@
 # after Tier 0.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+TIER0_LIB="$SCRIPT_DIR/lib/tier0.sh"
+TIER0_TMP=""
+
+if [ ! -f "$TIER0_LIB" ]; then
+    TIER0_TMP="$(mktemp -t decknix-tier0.XXXXXX)"
+    trap 'rm -f "$TIER0_TMP"' EXIT
+    TIER0_URL="${DECKNIX_TIER0_URL:-https://raw.githubusercontent.com/ldeck/decknix/main/bin/lib/tier0.sh}"
+    curl -fsSL "$TIER0_URL" -o "$TIER0_TMP"
+    TIER0_LIB="$TIER0_TMP"
+fi
 # shellcheck source=lib/tier0.sh
-. "$SCRIPT_DIR/lib/tier0.sh"
+. "$TIER0_LIB"
 
 ASSUME_YES=0
 DRY_RUN=0
