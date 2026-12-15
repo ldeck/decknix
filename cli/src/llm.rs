@@ -1021,6 +1021,48 @@ fn restart_local_llm_agent_if_loaded() {
     }
 }
 
+/// Select up to `limit` validation examples round-robin across every task
+/// so a single `shadow-eval --limit N` pass scores all tasks evenly rather
+/// than starving smaller buckets behind `turn-classifier` or `pr-review`.
+pub fn select_balanced_eval_examples(
+    raw_jsonl: &str,
+    task_filter: Option<&str>,
+    limit: usize,
+) -> Vec<TrainingExample> {
+    let mut by_task: BTreeMap<String, std::collections::VecDeque<TrainingExample>> = BTreeMap::new();
+    for line in raw_jsonl.lines() {
+        let Ok(ex) = serde_json::from_str::<TrainingExample>(line) else {
+            continue;
+        };
+        if ex.messages.len() < 3 {
+            continue;
+        }
+        if let Some(tf) = task_filter {
+            if ex.task != tf {
+                continue;
+            }
+        }
+        by_task.entry(ex.task.clone()).or_default().push_back(ex);
+    }
+    let mut out = Vec::with_capacity(limit);
+    while out.len() < limit {
+        let mut progressed = false;
+        for q in by_task.values_mut() {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(ex) = q.pop_front() {
+                out.push(ex);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
 pub fn run(action: LlmAction) -> anyhow::Result<i32> {
     let (hub_dir, state_root, llm_dir, claude_dir, pi_dir) = default_paths();
     let endpoint = std::env::var("LLAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string());
@@ -1166,22 +1208,9 @@ pub fn run(action: LlmAction) -> anyhow::Result<i32> {
             let adapter = active_adapter_name(&llm_dir).unwrap_or_else(|| "none (base)".to_string());
             let mut ran = 0usize;
             let mut agreed = 0usize;
+            let selected = select_balanced_eval_examples(&raw, args.task.as_deref(), args.limit);
 
-            for line in raw.lines() {
-                if ran >= args.limit {
-                    break;
-                }
-                let Ok(ex) = serde_json::from_str::<TrainingExample>(line) else {
-                    continue;
-                };
-                if let Some(ref tf) = args.task {
-                    if &ex.task != tf {
-                        continue;
-                    }
-                }
-                if ex.messages.len() < 3 {
-                    continue;
-                }
+            for ex in selected {
                 let sys_content = format!("{} /no_think", ex.messages[0].content);
                 let payload = json!({
                     "model": DEFAULT_BASE_MODEL,
@@ -1685,5 +1714,39 @@ mod tests {
         assert!(examples.iter().any(|e| e.teacher == "gemini-4-neon"));
         assert!(examples.iter().any(|e| e.teacher == "gpt-6-sol"));
         assert!(examples.iter().any(|e| e.teacher == "gemini-4-argon"));
+    }
+
+    #[test]
+    fn balanced_eval_sampler_covers_every_task_round_robin() {
+        let mk = |task: &str, i: usize| {
+            serde_json::to_string(&TrainingExample {
+                task: task.into(),
+                source: "test".into(),
+                teacher: "opus".into(),
+                weight: 1.0,
+                messages: vec![
+                    ChatMessage { role: "system".into(), content: "sys".into() },
+                    ChatMessage { role: "user".into(), content: format!("u{}", i) },
+                    ChatMessage { role: "assistant".into(), content: format!("a{}", i) },
+                ],
+            })
+            .unwrap()
+        };
+        // 10 pr-review followed by 2 shepherd-triage and 2 shipper-gate
+        let mut lines = Vec::new();
+        for i in 0..10 {
+            lines.push(mk("pr-review", i));
+        }
+        for i in 0..2 {
+            lines.push(mk("shepherd-triage", i));
+            lines.push(mk("shipper-gate", i));
+        }
+        let raw = lines.join("\n");
+        let picked = select_balanced_eval_examples(&raw, None, 6);
+        assert_eq!(picked.len(), 6);
+        let pr_n = picked.iter().filter(|e| e.task == "pr-review").count();
+        let sh_n = picked.iter().filter(|e| e.task == "shepherd-triage").count();
+        let sp_n = picked.iter().filter(|e| e.task == "shipper-gate").count();
+        assert_eq!((pr_n, sh_n, sp_n), (2, 2, 2));
     }
 }

@@ -19,6 +19,7 @@ in
     ./hub.nix
     ./iap-proxy.nix
     ./router.nix
+    ./conductor.nix
     ./local-llm.nix
     ./flake-updater.nix
   ];

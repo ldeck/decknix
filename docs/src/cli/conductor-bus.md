@@ -107,6 +107,15 @@ decknix conductor tick
 decknix conductor daemon --interval 15
 ```
 
+Enable the declarative Darwin LaunchAgent (`org.nixos.decknix-conductor`) in your system configuration so composed directives and ready Pipeline DAG phases execute automatically in the background:
+
+```nix
+decknix.services.conductor = {
+  enable = true;
+  intervalSecs = 15;
+};
+```
+
 ## Compaction, Archival & Cloud Portability (Slice 6)
 
 Closed packets older than 30 days are archived to Zstandard-compressed JSONL (`~/.local/state/decknix/conductor/archives/bus-archive-*.jsonl.zst`) and vacuumed automatically every Sunday by `org.nixos.decknix-session-gc` (or manually via `decknix bus compact [--older-than-days 30] [--dry-run]`). Packets belonging to `open`/`deferred` DecisionCards or active pipelines are never pruned.

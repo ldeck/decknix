@@ -9,6 +9,7 @@ decknix runs a few launchd jobs. This page lists every one the framework defines
 | `org.nixos.emacs-server` | user agent, KeepAlive | on | `services.emacs.decknix.enable` | `modules/darwin/emacs.nix` |
 | `org.nixos.decknix-hub` | user agent | off | `decknix.services.hub.enable` | `modules/darwin/hub.nix` |
 | `org.nixos.decknix-router` | user agent, every 120s | off | `decknix.services.router.enable` | `modules/darwin/router.nix` |
+| `org.nixos.decknix-conductor` | user agent, every 15s | off | `decknix.services.conductor.enable` | `modules/darwin/conductor.nix` |
 | `org.nixos.decknix-local-llm` (+ `-llm-harvest`, `-llm-train`) | user agent (on-demand + daily harvest) | off | `decknix.services.localLlm.enable` | `modules/darwin/local-llm.nix` |
 | `org.nixos.decknix-flake-live` (+ `-scheduled`, `-status`) | user agents (30m / daily / hourly) | off | `decknix.services.flakeUpdater.enable` | `modules/darwin/flake-updater.nix` |
 | `org.nixos.decknix-repo-sync` | user agent, every 3h | on | `services.decknix.repoSync.enable` | `modules/darwin/repo-sync.nix` |

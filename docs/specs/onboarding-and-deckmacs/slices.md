@@ -129,7 +129,9 @@ Dependency summary:
 - Acceptance: fixture of brew output yields stable classification; command makes no changes (asserted by tests stubbing `brew`).
 - Verify: tests; run on a machine with Homebrew (the reference machine has none).
 
-## 12. Fresh-machine test harness
+## 12. Fresh-machine test harness ✓
+
+- Status: **Completed** (`tests/fresh-machine-harness.sh` runs 14 isolated-HOME end-to-end onboarding/adoption/uninstall/leftover checks in ~2s plus `--tart-vm <name>` full macOS VM walkthrough mode, wired into `.github/workflows/onboarding-ci.yml` alongside `checks.aarch64-darwin.adoption-tiers`).
 
 - Repo: decknix. External: VM images or a spare macOS user; possibly a self-hosted runner (user). Approval: choice of harness (tart VM vs fresh user account) and where it runs.
 - Depends on: 3, 4.

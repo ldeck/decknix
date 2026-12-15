@@ -1,0 +1,52 @@
+name: Onboarding Harness
+
+on:
+  pull_request:
+    paths:
+      - 'bin/**'
+      - 'cli/**'
+      - 'lib/adoption.nix'
+      - 'modules/common/adoption.nix'
+      - 'tests/adoption.nix'
+      - 'tests/fresh-machine-harness.sh'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/onboarding-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'bin/**'
+      - 'cli/**'
+      - 'lib/adoption.nix'
+      - 'modules/common/adoption.nix'
+      - 'tests/adoption.nix'
+      - 'tests/fresh-machine-harness.sh'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/onboarding-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onboarding-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  harness:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+
+      - name: Check adoption-tier Nix evaluation (Tiers 1-3 fetch zero deckmacs)
+        run: nix build -L .#checks.aarch64-darwin.adoption-tiers
+
+      - name: Build decknix CLI
+        run: nix build -L .#packages.aarch64-darwin.decknix-cli -o result-cli
+
+      - name: Run Slice 12 fresh-machine onboarding & uninstall harness
+        run: DECKNIX_BIN="$PWD/result-cli/bin/decknix" ./tests/fresh-machine-harness.sh
