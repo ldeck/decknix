@@ -1418,20 +1418,119 @@ fn extract_json_str_field(s: &str, key: &str) -> Option<String> {
         .map(|m| m.as_str().trim().to_string())
 }
 
+/// Coarse operational intent class for free-form assistant turns (such as
+/// `shepherd-triage` and `shipper-gate` prose responses) so shadow evaluation
+/// measures decision agreement rather than impossible byte-for-byte prose equality.
+fn classify_operational_intent(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let has_any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    if has_any(&[
+        "do not merge",
+        "don't merge",
+        "hold",
+        "freeze",
+        "blocked",
+        "blocking",
+        "conflict",
+        "failing",
+        "failed",
+        "cannot ship",
+        "not ready",
+        "abort",
+    ]) {
+        return Some("block");
+    }
+    if has_any(&[
+        "merge",
+        "ship",
+        "promote",
+        "deploy",
+        "ready to merge",
+        "landing",
+    ]) {
+        return Some("ship");
+    }
+    if has_any(&[
+        "fix",
+        "squash",
+        "reply",
+        "resolve",
+        "rebase",
+        "nit",
+        "thread",
+        "push",
+        "address",
+    ]) {
+        return Some("fix");
+    }
+    if has_any(&[
+        "approve",
+        "lgtm",
+        "transition",
+        "assign",
+        "close",
+        "done",
+        "verified",
+    ]) {
+        return Some("approve");
+    }
+    if has_any(&[
+        "investigate",
+        "check",
+        "verify",
+        "confirm",
+        "escalate",
+        "choose one",
+        "defer",
+        "wait",
+    ]) {
+        return Some("investigate");
+    }
+    None
+}
+
+fn content_word_jaccard(a: &str, b: &str) -> f64 {
+    let words = |s: &str| -> std::collections::HashSet<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    };
+    let sa = words(a);
+    let sb = words(b);
+    if sa.is_empty() || sb.is_empty() {
+        return 0.0;
+    }
+    let inter = sa.intersection(&sb).count();
+    let union = sa.union(&sb).count();
+    inter as f64 / union.max(1) as f64
+}
+
 pub fn compare_shadow_outputs(got: &str, expected: &str) -> bool {
+    let clean_got = strip_think_tags(got);
     if let Ok(e) = serde_json::from_str::<Value>(expected) {
         for field in ["state", "verdict", "role"] {
             if let Some(ev) = e.get(field).and_then(Value::as_str) {
-                return extract_json_str_field(got, field)
+                return extract_json_str_field(&clean_got, field)
                     .map(|gv| gv.eq_ignore_ascii_case(ev))
                     .unwrap_or(false);
             }
         }
-        if let Some(g) = extract_json_value(got) {
+        if let Some(g) = extract_json_value(&clean_got) {
             return g == e;
         }
+        return false;
     }
-    got.trim().eq_ignore_ascii_case(expected.trim())
+    if clean_got.trim().eq_ignore_ascii_case(expected.trim()) {
+        return true;
+    }
+    if let (Some(gi), Some(ei)) = (
+        classify_operational_intent(&clean_got),
+        classify_operational_intent(expected),
+    ) {
+        return gi == ei;
+    }
+    content_word_jaccard(&clean_got, expected) >= 0.25
 }
 
 /// Compare a local model's raw response against the expected router role.
@@ -1748,5 +1847,31 @@ mod tests {
         let sh_n = picked.iter().filter(|e| e.task == "shepherd-triage").count();
         let sp_n = picked.iter().filter(|e| e.task == "shipper-gate").count();
         assert_eq!((pr_n, sh_n, sp_n), (2, 2, 2));
+    }
+
+    #[test]
+    fn compare_shadow_outputs_scores_prose_intent_without_loosening_json() {
+        // Strict JSON tasks stay strict on verdict/state/role
+        assert!(compare_shadow_outputs(
+            "<think>ok</think>{\"verdict\":\"APPROVE\"}",
+            "{\"verdict\":\"approve\"}"
+        ));
+        assert!(!compare_shadow_outputs(
+            "{\"verdict\":\"REQUEST_CHANGES\"}",
+            "{\"verdict\":\"APPROVE\"}"
+        ));
+        // Prose shepherd-triage / shipper-gate turns match on operational intent
+        assert!(compare_shadow_outputs(
+            "Hold merge — CI check is failing on head SHA.",
+            "Do not merge yet: build failed."
+        ));
+        assert!(compare_shadow_outputs(
+            "All checks green; ready to merge and ship.",
+            "Looks clean, let's merge and deploy to dev."
+        ));
+        assert!(!compare_shadow_outputs(
+            "Ready to merge and ship now.",
+            "Hold and block — live incident in #incident-broadcast-only."
+        ));
     }
 }
