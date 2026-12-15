@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Subcommand, Debug, Clone)]
@@ -163,6 +163,27 @@ pub struct InputStatusRow {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActiveVersionsState {
+    pub system_path: String,
+    pub switched_at: i64,
+    #[serde(default)]
+    pub revisions: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveComponentStatus {
+    pub name: String,
+    pub mode: String, // "override" | "locked"
+    pub checkout_path: Option<String>,
+    pub active_rev: Option<String>,
+    pub target_rev: Option<String>,
+    pub pending_commits: u64,
+    pub dirty_files: usize,
+    pub behind_origin: u64,
+    pub switch_needed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlakeInputsFeed {
     pub version: u32,
@@ -170,6 +191,8 @@ pub struct FlakeInputsFeed {
     pub total: usize,
     pub behind: usize,
     pub items: Vec<InputStatusRow>,
+    #[serde(default)]
+    pub active_system: Vec<ActiveComponentStatus>,
 }
 
 // ── Pure Parsing Helpers ───────────────────────────────────────────────
@@ -745,20 +768,229 @@ pub fn collect_status(cfg: &FlakeUpdaterConfig, flake_filter: Option<&str>, offl
     })
 }
 
+pub fn active_versions_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".local/state/decknix/active-versions.json")
+}
+
+fn git_short_rev(repo: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "rev-parse", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let full = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if full.is_empty() { None } else { Some(full) }
+}
+
+fn git_dirty_count(repo: &Path) -> usize {
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "status", "--porcelain"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn git_commit_distance(repo: &Path, from_rev: &str, to_ref: &str) -> Option<u64> {
+    let range = format!("{}..{}", from_rev, to_ref);
+    let out = Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "rev-list", "--count", &range])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+}
+
+fn short7(s: &str) -> String {
+    s.chars().take(7).collect()
+}
+
+/// Persist the exact revisions active after a successful `decknix switch`
+/// (local override HEADs + `~/.config/decknix/flake.lock` pins) and refresh
+/// `flake-inputs.json` offline so `*Agent Sidebar*` updates immediately.
+pub fn record_active_versions(
+    config_dir: &Path,
+    overrides: &[(String, PathBuf)],
+    system_path: &Path,
+) {
+    let mut revs: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(raw) = fs::read_to_string(config_dir.join("flake.lock")) {
+        if let Ok(lock_json) = serde_json::from_str::<Value>(&raw) {
+            for li in parse_flake_lock("system", config_dir, &lock_json, &BTreeMap::new()) {
+                if let Some(r) = li.pinned_rev {
+                    revs.insert(li.name, r);
+                }
+            }
+        }
+    }
+    for (name, path) in overrides {
+        if let Some(head) = git_short_rev(path) {
+            revs.insert(name.clone(), head);
+        }
+    }
+    let state = ActiveVersionsState {
+        system_path: system_path.display().to_string(),
+        switched_at: now_epoch(),
+        revisions: revs,
+    };
+    let dest = active_versions_path();
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_string_pretty(&state) {
+        if fs::write(&tmp, body).is_ok() {
+            let _ = fs::rename(&tmp, &dest);
+        }
+    }
+    // Fast offline refresh so sidebar clears pending badges immediately.
+    let _ = run(InputsAction::Status(InputsStatusArgs {
+        flake: None,
+        offline: true,
+        quiet: true,
+        json: false,
+    }));
+}
+
+fn load_switch_overrides_map(config_dir: &Path) -> BTreeMap<String, PathBuf> {
+    let mut out = BTreeMap::new();
+    let Ok(raw) = fs::read_to_string(config_dir.join("settings.toml")) else {
+        return out;
+    };
+    let Ok(doc) = raw.parse::<toml::Value>() else {
+        return out;
+    };
+    if let Some(tbl) = doc
+        .get("switch")
+        .and_then(|s| s.get("overrides"))
+        .and_then(|o| o.as_table())
+    {
+        for (k, v) in tbl {
+            if let Some(p) = v.as_str() {
+                out.insert(k.clone(), expand_tilde(p));
+            }
+        }
+    }
+    out
+}
+
+pub fn compute_active_system(
+    _config_dir: &Path,
+    active_state: Option<&ActiveVersionsState>,
+    overrides: &BTreeMap<String, PathBuf>,
+    rows: &[InputStatusRow],
+) -> Vec<ActiveComponentStatus> {
+    let mut names: Vec<String> = Vec::new();
+    for preferred in ["decknix", "deckmacs", "nc-config"] {
+        if overrides.contains_key(preferred)
+            || rows.iter().any(|r| r.flake == "system" && r.name == preferred)
+            || active_state.map(|s| s.revisions.contains_key(preferred)).unwrap_or(false)
+        {
+            names.push(preferred.to_string());
+        }
+    }
+    for k in overrides.keys() {
+        if !names.contains(k) {
+            names.push(k.clone());
+        }
+    }
+
+    let mut out = Vec::new();
+    for name in names {
+        let sys_row = rows.iter().find(|r| r.flake == "system" && r.name == name);
+        let active_full = active_state
+            .and_then(|s| s.revisions.get(&name).cloned())
+            .or_else(|| sys_row.and_then(|r| r.pinned_rev.clone()));
+
+        if let Some(ov_path) = overrides.get(&name) {
+            let head_full = git_short_rev(ov_path);
+            let dirty_files = if ov_path.join(".git").exists() {
+                git_dirty_count(ov_path)
+            } else {
+                0
+            };
+            let behind_origin = git_commit_distance(ov_path, "HEAD", "@{u}").unwrap_or(0);
+            let pending_commits = match (active_full.as_deref(), head_full.as_deref()) {
+                (Some(a), Some(h)) if !a.is_empty() && !h.is_empty() => {
+                    if h.starts_with(a) || a.starts_with(h) {
+                        0
+                    } else {
+                        git_commit_distance(ov_path, a, "HEAD").unwrap_or(1)
+                    }
+                }
+                _ => 0,
+            };
+            let switch_needed = pending_commits > 0 || dirty_files > 0;
+            out.push(ActiveComponentStatus {
+                name,
+                mode: "override".into(),
+                checkout_path: Some(ov_path.display().to_string()),
+                active_rev: active_full.as_deref().map(short7),
+                target_rev: head_full.as_deref().map(short7),
+                pending_commits,
+                dirty_files,
+                behind_origin,
+                switch_needed,
+            });
+        } else {
+            let pending = sys_row.and_then(|r| r.commits_behind).unwrap_or(0);
+            let target = sys_row.and_then(|r| r.upstream_rev.clone());
+            out.push(ActiveComponentStatus {
+                name,
+                mode: "locked".into(),
+                checkout_path: None,
+                active_rev: active_full.as_deref().map(short7),
+                target_rev: target.as_deref().map(short7),
+                pending_commits: pending,
+                dirty_files: 0,
+                behind_origin: 0,
+                switch_needed: pending > 0,
+            });
+        }
+    }
+    out
+}
+
 pub fn run(action: InputsAction) -> anyhow::Result<i32> {
     let cfg = load_updater_config();
-    let hub_dir = dirs::home_dir().unwrap_or_default().join(".config/decknix/hub");
+    let config_dir = dirs::home_dir().unwrap_or_default().join(".config/decknix");
+    let hub_dir = config_dir.join("hub");
 
     match action {
         InputsAction::Status(args) => {
             let rows = collect_status(&cfg, args.flake.as_deref(), args.offline);
             let behind = rows.iter().filter(|r| r.state == "behind").count();
+            let active_state: Option<ActiveVersionsState> = fs::read_to_string(active_versions_path())
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let overrides = load_switch_overrides_map(&config_dir);
+            let active_system =
+                compute_active_system(&config_dir, active_state.as_ref(), &overrides, &rows);
             let feed = FlakeInputsFeed {
                 version: 1,
                 updated: format_iso8601(now_epoch()),
                 total: rows.len(),
                 behind,
                 items: rows.clone(),
+                active_system,
             };
             let _ = write_inputs_feed(&hub_dir, &feed);
             if args.json {
@@ -890,7 +1122,16 @@ pub fn run(action: InputsAction) -> anyhow::Result<i32> {
                         updated: format_iso8601(now_epoch()),
                         total: fresh.len(),
                         behind,
-                        items: fresh,
+                        items: fresh.clone(),
+                        active_system: compute_active_system(
+                            &config_dir,
+                            fs::read_to_string(active_versions_path())
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<ActiveVersionsState>(&s).ok())
+                                .as_ref(),
+                            &load_switch_overrides_map(&config_dir),
+                            &fresh,
+                        ),
                     },
                 );
                 if args.warm {
@@ -1013,5 +1254,56 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(fs::read(&lock).unwrap(), original);
+    }
+
+    #[test]
+    fn active_system_detects_override_pending_commits_and_dirty_files() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("decknix");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(["-C", &repo.to_string_lossy()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-q"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "c1"]);
+        let c1 = git_short_rev(&repo).unwrap();
+
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "c2"]);
+        fs::write(repo.join("a.txt"), "v3\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "c3"]);
+        // Plus 1 dirty unstaged edit
+        fs::write(repo.join("dirty.txt"), "wip\n").unwrap();
+
+        let mut revs = BTreeMap::new();
+        revs.insert("decknix".into(), c1.clone());
+        let active_state = ActiveVersionsState {
+            system_path: "/nix/store/fake".into(),
+            switched_at: 1000,
+            revisions: revs,
+        };
+        let mut overrides = BTreeMap::new();
+        overrides.insert("decknix".into(), repo.clone());
+
+        let status = compute_active_system(tmp.path(), Some(&active_state), &overrides, &[]);
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].name, "decknix");
+        assert_eq!(status[0].mode, "override");
+        assert_eq!(status[0].pending_commits, 2);
+        assert_eq!(status[0].dirty_files, 1);
+        assert!(status[0].switch_needed);
     }
 }

@@ -1929,6 +1929,9 @@ fn run_switch(
     if !dry_run && !force && !warm {
         if let (Some(ref wp), Some(ref cur)) = (&warm_hit, &current_path) {
             if wp == cur {
+                if !inputs::active_versions_path().exists() {
+                    inputs::record_active_versions(&config_dir, &overrides, cur);
+                }
                 println!("✅ Already up to date (warm cache)");
                 println!("   {}", wp.display());
                 verify_launch_agents();
@@ -2052,6 +2055,8 @@ fn run_switch(
     if !act_status.success() {
         return Err(SwitchFailed(act_status.code().unwrap_or(1)).into());
     }
+
+    inputs::record_active_versions(&config_dir, &overrides, &new_path);
 
     // After successful switch, restart any changed non-dormant user LaunchAgents
     let agents_after = snapshot_launch_agents();
