@@ -875,7 +875,7 @@ fn load_switch_overrides_map(config_dir: &Path) -> BTreeMap<String, PathBuf> {
     let Ok(raw) = fs::read_to_string(config_dir.join("settings.toml")) else {
         return out;
     };
-    let Ok(doc) = raw.parse::<toml::Value>() else {
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
         return out;
     };
     if let Some(tbl) = doc
@@ -1297,6 +1297,15 @@ mod tests {
         };
         let mut overrides = BTreeMap::new();
         overrides.insert("decknix".into(), repo.clone());
+
+        // Also verify load_switch_overrides_map parses real [switch.overrides] TOML
+        fs::write(
+            tmp.path().join("settings.toml"),
+            format!("[switch.overrides]\ndecknix = \"{}\"\n", repo.display()),
+        )
+        .unwrap();
+        let loaded = load_switch_overrides_map(tmp.path());
+        assert_eq!(loaded.get("decknix"), Some(&repo));
 
         let status = compute_active_system(tmp.path(), Some(&active_state), &overrides, &[]);
         assert_eq!(status.len(), 1);
