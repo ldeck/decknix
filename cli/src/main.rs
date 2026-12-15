@@ -1146,9 +1146,20 @@ fn verify_launch_agents() {
         Err(_) => return,
     };
     let labels: Vec<String> = agents.keys().cloned().collect();
-    let down = find_down_agents(&list_output, &labels);
+    let agents_dir = dirs::home_dir()
+        .unwrap_or_default()
+        .join("Library/LaunchAgents");
+    let down: Vec<String> = find_down_agents(&list_output, &labels)
+        .into_iter()
+        .filter(|label| {
+            let plist_path = agents_dir.join(format!("{}.plist", label));
+            fs::read_to_string(&plist_path)
+                .map(|xml| plist_xml_is_persistent_daemon(&xml))
+                .unwrap_or(false)
+        })
+        .collect();
     if down.is_empty() {
-        eprintln!("✅ All LaunchAgents running.");
+        eprintln!("✅ All persistent LaunchAgents running.");
         return;
     }
     let uid = unsafe { libc::getuid() };
@@ -1374,6 +1385,32 @@ fn plist_xml_is_on_demand(xml: &str) -> bool {
     has_run_at_load_false && !has_keep_alive_true
 }
 
+/// True ONLY for long-running persistent daemons that should always stay alive
+/// (i.e. `KeepAlive = true`, or `RunAtLoad = true` without a periodic schedule).
+/// Returns `false` for dormant on-demand services (e.g. prod IAP proxies, local-llm)
+/// and for scheduled/interval timer jobs (`StartInterval` / `StartCalendarInterval`).
+fn plist_xml_is_persistent_daemon(xml: &str) -> bool {
+    if plist_xml_is_on_demand(xml) {
+        return false;
+    }
+    let has_keep_alive_true = xml
+        .split("<key>KeepAlive</key>")
+        .nth(1)
+        .map(|rest| rest.trim_start().starts_with("<true/>") || rest.trim_start().starts_with("<dict>"))
+        .unwrap_or(false);
+    if has_keep_alive_true {
+        return true;
+    }
+    let is_periodic = xml.contains("<key>StartInterval</key>")
+        || xml.contains("<key>StartCalendarInterval</key>");
+    let has_run_at_load_true = xml
+        .split("<key>RunAtLoad</key>")
+        .nth(1)
+        .map(|rest| rest.trim_start().starts_with("<true/>"))
+        .unwrap_or(false);
+    has_run_at_load_true && !is_periodic
+}
+
 fn running_launchd_agents() -> HashSet<String> {
     Command::new("launchctl")
         .arg("list")
@@ -1437,8 +1474,8 @@ fn restart_changed_agents(
             .unwrap_or_default()
             .join(format!("Library/LaunchAgents/{}.plist", label));
         if let Ok(xml) = fs::read_to_string(&plist_path) {
-            if plist_xml_is_on_demand(&xml) && !running.contains(*label) {
-                eprintln!("⏭️  {} changed (on-demand, dormant — not auto-started).", label);
+            if !plist_xml_is_persistent_daemon(&xml) && !running.contains(*label) {
+                eprintln!("⏭️  {} changed (on-demand or scheduled, dormant — not auto-started).", label);
                 continue;
             }
         }
@@ -3261,5 +3298,17 @@ org-config = "~/Code/my-org/decknix-config"
     fn merge_override_sources_empty_inputs_gives_empty() {
         let merged = merge_override_sources(&[], &[], false);
         assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn plist_xml_is_persistent_daemon_skips_on_demand_and_scheduled_timers() {
+        let keepalive = "<dict><key>KeepAlive</key><true/><key>RunAtLoad</key><true/></dict>";
+        let on_demand = "<dict><key>KeepAlive</key><false/><key>RunAtLoad</key><false/></dict>";
+        let interval = "<dict><key>RunAtLoad</key><true/><key>StartInterval</key><integer>1800</integer></dict>";
+        let calendar = "<dict><key>RunAtLoad</key><false/><key>StartCalendarInterval</key><dict/></dict>";
+        assert!(plist_xml_is_persistent_daemon(keepalive));
+        assert!(!plist_xml_is_persistent_daemon(on_demand));
+        assert!(!plist_xml_is_persistent_daemon(interval));
+        assert!(!plist_xml_is_persistent_daemon(calendar));
     }
 }

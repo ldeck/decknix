@@ -220,7 +220,7 @@ review launchers; `new-session` seeds interactive `C-c A n`.  `C-c A f`
 (fork) inherits the source conversation's persisted model/mode (falling
 back to the `new-session` defaults), and the sidebar worktree `w s`
 action keeps `decknix-agent-default-provider` with no model pin.
-See [Model Selection](./agent-shell/foundation.md#model-selection)
+See [Model Selection](https://ldeck.github.io/deckmacs/agent-shell/foundation.html#model-selection)
 for the full override-lever hierarchy.
 
 ## Custom Commands
@@ -233,7 +233,7 @@ Nix-managed commands are deployed to `~/.claude/commands/` (the shared slash-com
 # C-c c n  → Create new command (opens template in ~/.claude/commands/)
 ```
 
-See [Productivity](./agent-shell/productivity.md) for the full command framework.
+See [Productivity](https://ldeck.github.io/deckmacs/agent-shell/productivity.html) for the full command framework.
 
 ## Claude Permissions
 

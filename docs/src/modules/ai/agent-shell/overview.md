@@ -1,55 +1,20 @@
-# Agent Shell
+# Agent Shell (Deckmacs)
 
-The Emacs Agent Shell is a native, multi-session AI agent interface built on [agent-shell.el](https://github.com/xenodium/agent-shell) and the Augment Code Protocol (ACP). It turns Emacs into a first-class AI development environment where sessions are persistent, context-aware, and deeply integrated with your workflow.
+The Emacs **Agent Shell**, **Interactive Workbenches**, **Coordinator Mode**, **Sidebar Layouts**, and **Agent Conductor UI** now live in the standalone **[Deckmacs Documentation](https://ldeck.github.io/deckmacs/)** (`github:ldeck/deckmacs`, Tier 4–5 of Decknix adoption).
 
-## Why Not Just a Chat Buffer?
+## Canonical Deckmacs Guides
 
-Most AI integrations treat conversations as disposable text. Agent Shell treats them as **first-class objects**:
+- **[Emacs & Deckmacs Overview](https://ldeck.github.io/deckmacs/emacs.html)**: modules, Eglot LSP, Magit, Treemacs, daemon lifecycle.
+- **[Agent Shell Overview](https://ldeck.github.io/deckmacs/agent-shell/overview.html)** & **[Guided Tour](https://ldeck.github.io/deckmacs/agent-shell/walkthrough.html)**: ACP sessions for Claude Code, Pi (Vertex/Codex/Local MLX), Auggie, and others.
+- **[Foundation](https://ldeck.github.io/deckmacs/agent-shell/foundation.html)**: model selection, per-purpose defaults, Pi interactive model & thinking picker.
+- **[Interactive Workbenches](https://ldeck.github.io/deckmacs/agent-shell/workbenches.html)**: `*PR Review*` (2x PNG Mermaid, `R` stale re-review, `S` bot-PR ship), `*Plan Review*`, `*Task Journey*`, `*Session Board*`, `*Token Usage*`, `*Conductor*` (`C-c A d`), `*Conductor: Overview*` (`M` Mermaid flowcharts), `*Decisions*` (`C-c A D`), optional Training Wheels mode (`H`), and the clickable `System` version footer.
+- **[Coordinator, Quiet Folding & Pipeline](https://ldeck.github.io/deckmacs/agent-shell/coordinator.html)**: `C-c s M/E/J/T/^/m/z`, automated-turn folding (`▸ ⛓`), Sidebar `Pipeline` `RET` menu, `Disk`/`System`/`Inputs` footers.
+- **[Keybindings Reference](https://ldeck.github.io/deckmacs/agent-shell/keybindings.html)** & **[Sidebar Layouts](https://ldeck.github.io/deckmacs/agent-shell/layouts/index.html)** (`Global`, `Requests`, `WIP`, `Live`).
+- **[Multi-Session](https://ldeck.github.io/deckmacs/agent-shell/multi-session.html)**, **[Productivity](https://ldeck.github.io/deckmacs/agent-shell/productivity.html)**, **[Coordination Boards](https://ldeck.github.io/deckmacs/agent-shell/boards.html)**, **[Auto-Resume After Network Loss](https://ldeck.github.io/deckmacs/agent-shell/network-resume.html)**, and **[How It Compares](https://ldeck.github.io/deckmacs/agent-shell/comparison.html)**.
 
-- **Sessions persist** — resume any conversation from days ago with full context
-- **Sessions have metadata** — tags, pinned issues, CI status, review threads
-- **Sessions are searchable** — find any past session by keyword or tag
-- **Sessions are composable** — structured prompts via templates and slash commands
-- **Sessions are work-aware** — auto-detect issues, PRs, and Jira tickets from conversation text
+## CLI Companions in This Book
 
-## Package Ecosystem
-
-Agent Shell is assembled from 6 packages using tiered sourcing:
-
-| Package | Source | Purpose |
-|---------|--------|---------|
-| `shell-maker` | nixpkgs unstable | Comint-like shell buffer management |
-| `acp` | nixpkgs unstable | Augment Code Protocol client |
-| `agent-shell` | nixpkgs unstable | Core agent interface |
-| `agent-shell-manager` | Custom derivation | Tabulated session dashboard |
-| `agent-shell-workspace` | Custom derivation | Dedicated tab-bar workspace |
-| `agent-shell-attention` | Custom derivation | Mode-line attention tracker |
-
-Plus ~1,800 lines of custom Elisp in `agent-shell.nix` providing sessions, tags, compose, commands, templates, and context awareness.
-
-## Layers
-
-The implementation is organised into 5 layers, each building on the previous:
-
-| Layer | Name | What It Provides | Page |
-|-------|------|------------------|------|
-| 1 | **Foundation** | Core shell, ACP protocol, package sourcing | [Foundation →](./foundation.md) |
-| 2 | **Multi-Session** | Session picker, resume, history, quit | [Multi-Session →](./multi-session.md) |
-| 3 | **Productivity** | Compose buffer, templates, commands, tags | [Productivity →](./productivity.md) |
-| 4 | **Integration** | MCP servers, declarative tool config | [Integration →](./integration.md) |
-| 5 | **Context** | Issues, PRs, CI status, review threads | [Context →](./context.md) |
-
-## Quick Reference
-
-```
-C-c A a    Start / switch to agent
-C-c A s    Session picker (live + saved + new)
-C-c A e    Compose multi-line prompt
-C-c A ?    Full keybinding help
-C-c A I    Context panel (issues, PRs, CI)
-```
-
-Inside an agent-shell buffer, drop the `A` prefix: `C-c s`, `C-c e`, `C-c ?`, etc.
-
-→ **[Full keybinding reference](./keybindings.md)**
-
+- [Session Messaging](../../../cli/session-messaging.md) & [Agent Dispatch](../../../cli/agent-dispatch.md)
+- [Agent Conductor EventBus, Pipelines & Workers](../../../cli/conductor-bus.md)
+- [Event Router & Specialised Lanes](../../../cli/event-router.md)
+- [Local LLM Distillation](../../../cli/local-llm.md)

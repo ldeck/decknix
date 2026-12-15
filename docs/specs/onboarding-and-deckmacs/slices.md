@@ -137,7 +137,9 @@ Dependency summary:
 - Acceptance: all scenarios pass on a fresh macOS VM; timings recorded against spec section 9 targets.
 - Verify: harness logs attached to the commit message or a docs page.
 
-## 13. Docs information architecture
+## 13. Docs information architecture ✓
+
+- Status: **Completed** (`deckmacs` publishes its own searchable mdBook at `https://ldeck.github.io/deckmacs/`; `decknix/docs/src/modules/ai/agent-shell/` deduplicated to a single landing page linking out to `ldeck.github.io/deckmacs/`; `experiment-decknix-config` publishes internal skills, modules & workflow docs; all three books verified with 0 missing and 0 orphaned links).
 
 - Repo: decknix (public), deckmacs (its own book), overlay (private doc). External: **publish docs sites** (push to `main` triggers Pages; user). Approval: none beyond spec.
 - Depends on: 1; content for tiers needs 3 and 4; deckmacs pages need 7 and 8.

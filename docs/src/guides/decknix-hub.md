@@ -108,7 +108,7 @@ that across restarts. An undelivered one is retried every five minutes.
 The hub never merges. The session does, under the repo's own rules and its
 ship flow, and should re-check the live PR first: the WIP feed can be up to
 five minutes old. A ready PR no live session took (`delivery` other than
-`sent`) is listed in the sidebar [ship queue](../modules/ai/agent-shell/layouts/wip.md#ship-queue)
+`sent`) is listed in the sidebar [ship queue](https://ldeck.github.io/deckmacs/agent-shell/layouts/wip.html#ship-queue)
 as `approved · ready to merge` (or `approved · comments to classify`). No
 session is spawned for it: the hub has no session identity to sign a spawn
 with, and an automatic spawn would spend model credit on every approval.
@@ -425,7 +425,7 @@ All state is stored in `~/.config/decknix/hub/`:
 
 | File | Content |
 |------|---------|
-| `github-reviews.json` | PR reviews needing your attention (per-PR attention signals — `my_review`, `others_reviewed`, `re_requested`, `comment_mentioned`, `review_stale`, `review_decision` — drive the sidebar's [reviewed filter](../modules/ai/agent-shell/layouts/requests.md#the-reviewed-filter-r)) |
+| `github-reviews.json` | PR reviews needing your attention (per-PR attention signals — `my_review`, `others_reviewed`, `re_requested`, `comment_mentioned`, `review_stale`, `review_decision` — drive the sidebar's [reviewed filter](https://ldeck.github.io/deckmacs/agent-shell/layouts/requests.html#the-reviewed-filter-r)) |
 | `github-wip.json` | Your open PRs, and merged ones within `mergedRetentionDays`, with CI status and branches. `state` is upper case (`OPEN`, `MERGED`). `errors` lists queries that failed this poll without failing it. Each PR carries `author`, `head_sha` and `merge_state` (GitHub's `mergeStateStatus`), and with `mergeReadyNotify` a `merge_ready` object (`verdict`, `comments`, `delivery`: `sent`, `no-session`, `no-receiver` or `failed`, and `session` once sent) |
 | `merge-ready-state.json` | With `mergeReadyNotify`: which (head SHA, verdict) each open PR was already sent for, and the last undelivered attempt |
 | `jira-tasks.json` | Jira issues assigned to you and not Done (`items`), to pick up (`pick_up`), their true counts (`in_progress_total`, `pick_up_total`), the `projects` and `pick_up_projects` used, and `errors` |
