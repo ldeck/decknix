@@ -27,12 +27,24 @@ tier0_check_platform() {
 }
 
 tier0_load_nix_profile() {
+    # Upstream nix-daemon.sh references $ZSH_VERSION / $BASH_VERSION unguarded,
+    # which aborts under `set -u` in strict installers.
+    local restore_nounset=0
+    case "$-" in
+        *u*)
+            restore_nounset=1
+            set +u
+            ;;
+    esac
     if [ -e '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
         # shellcheck disable=SC1091
         . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
     elif [ -e "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then
         # shellcheck disable=SC1091
         . "$HOME/.nix-profile/etc/profile.d/nix.sh"
+    fi
+    if [ "$restore_nounset" = "1" ]; then
+        set -u
     fi
 }
 
