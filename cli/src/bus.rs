@@ -684,6 +684,22 @@ pub struct SqliteEventBus {
 }
 
 impl SqliteEventBus {
+    pub fn decision_payload(&self, card_id: &str) -> Result<Value> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT p.payload_json
+                 FROM decisions d
+                 JOIN packets p ON p.offset = d.packet_offset
+                 WHERE d.card_id = ?1",
+                params![card_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let raw = raw.ok_or_else(|| anyhow!("decision card '{}' not found", card_id))?;
+        Ok(serde_json::from_str(&raw).unwrap_or(Value::Null))
+    }
+
     pub fn open(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)
@@ -1619,16 +1635,11 @@ pub fn run(action: BusAction) -> Result<i32> {
             Ok(0)
         }
         BusAction::Answer(args) => {
-            let (dec, ans) = bus.answer_decision(
-                &args.card_id,
-                &args.choice,
-                args.edit.as_deref(),
-                args.note.as_deref(),
-            )?;
             let mut dispatch_note: Option<String> = None;
             if !args.no_dispatch {
+                let payload = bus.decision_payload(&args.card_id)?;
                 if let Some(action) = resolve_on_answer_action(
-                    &dec.payload,
+                    &payload,
                     &args.choice,
                     args.edit.as_deref(),
                     args.note.as_deref(),
@@ -1636,6 +1647,12 @@ pub fn run(action: BusAction) -> Result<i32> {
                     dispatch_note = Some(execute_answer_dispatch(&action)?);
                 }
             }
+            let (dec, ans) = bus.answer_decision(
+                &args.card_id,
+                &args.choice,
+                args.edit.as_deref(),
+                args.note.as_deref(),
+            )?;
             let _ = bus.export_summary(&hub_dir, now);
             if args.json {
                 println!(
