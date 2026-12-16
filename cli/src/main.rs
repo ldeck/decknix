@@ -1627,8 +1627,22 @@ fn audit_repo_worktrees(
     let live_wts = list_worktrees(&entry.primary).unwrap_or_else(|_| entry.worktrees.clone());
     let merged_set = merged_branches_for_repo(&entry.primary);
     let orphan_set = orphan_branches_for_repo(&entry.primary);
+    let dirty_flags: Vec<bool> = if live_wts.len() <= 2 {
+        live_wts.iter().map(|(_, p)| is_dirty(p)).collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = live_wts
+                .iter()
+                .map(|(_, p)| s.spawn(move || is_dirty(p)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect()
+        })
+    };
     let mut wt_reports = Vec::new();
-    for (branch, path) in &live_wts {
+    for ((branch, path), dirty) in live_wts.iter().zip(dirty_flags.into_iter()) {
         let age = mtime_age(path, now);
         if !filter_matches(compiled, &entry.repo, path, age) {
             continue;
@@ -1636,7 +1650,7 @@ fn audit_repo_worktrees(
         wt_reports.push(serde_json::json!({
             "branch": branch,
             "path": path,
-            "dirty": is_dirty(path),
+            "dirty": dirty,
             "orphan": orphan_set.contains(branch),
             "active": sessions.contains(path),
             "merged": merged_set.contains(branch),
@@ -1647,8 +1661,10 @@ fn audit_repo_worktrees(
 }
 
 fn is_dirty(path: &Path) -> bool {
+    // `--untracked-files=no` avoids 11s+ filesystem crawls per worktree on
+    // large monoliths while still detecting staged and unstaged tracked edits.
     let output = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .args(["status", "--porcelain", "--untracked-files=no"])
         .current_dir(path)
         .output();
     match output {
