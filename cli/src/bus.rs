@@ -602,6 +602,24 @@ pub fn resolve_on_answer_action(
     }
 }
 
+pub fn session_send_args<'a>(
+    session_id: &'a str,
+    reason: &'a str,
+    message: &'a str,
+) -> [&'a str; 9] {
+    [
+        "session",
+        "send",
+        session_id,
+        "--when",
+        "now",
+        "--reason",
+        reason,
+        "-m",
+        message,
+    ]
+}
+
 pub fn execute_answer_dispatch(action: &AnswerDispatch) -> Result<String> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("decknix"));
     match action {
@@ -611,17 +629,7 @@ pub fn execute_answer_dispatch(action: &AnswerDispatch) -> Result<String> {
             reason,
         } => {
             let st = std::process::Command::new(&exe)
-                .args([
-                    "session",
-                    "send",
-                    session_id,
-                    "--when",
-                    "any",
-                    "--reason",
-                    reason,
-                    "-m",
-                    message,
-                ])
+                .args(session_send_args(session_id, reason, message))
                 .status()
                 .with_context(|| format!("dispatching reply to session {}", session_id))?;
             if !st.success() {
@@ -2073,5 +2081,13 @@ mod tests {
             let k = req.as_str().unwrap();
             assert!(sample.get(k).is_some(), "missing required schema field '{}'", k);
         }
+    }
+
+    #[test]
+    fn session_send_args_uses_valid_when_mode() {
+        let args = session_send_args("a1e1c861", "decision-answer", "1");
+        assert_eq!(args[3], "--when");
+        assert!(matches!(args[4], "idle" | "now" | "interrupt"));
+        assert_eq!(args[4], "now");
     }
 }
