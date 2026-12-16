@@ -875,7 +875,7 @@ fn get_repo_identity(path: &Path) -> Option<String> {
 
 fn list_worktrees(path: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let output = Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
+        .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
         .current_dir(path)
         .output()?;
     if !output.status.success() {
@@ -1568,7 +1568,7 @@ fn merged_branches_for_repo(primary: &Path) -> HashSet<String> {
         "development",
     ] {
         if let Ok(o) = Command::new("git")
-            .args(["branch", "--merged", base])
+            .args(["--no-optional-locks", "branch", "--merged", base])
             .current_dir(primary)
             .output()
         {
@@ -1593,7 +1593,7 @@ fn merged_branches_for_repo(primary: &Path) -> HashSet<String> {
 fn orphan_branches_for_repo(primary: &Path) -> HashSet<String> {
     let mut orphans = HashSet::new();
     if let Ok(o) = Command::new("git")
-        .args(["branch", "-vv"])
+        .args(["--no-optional-locks", "branch", "-vv"])
         .current_dir(primary)
         .output()
     {
@@ -1625,13 +1625,35 @@ fn audit_repo_worktrees(
         return (entry.worktrees.clone(), Vec::new());
     }
     let live_wts = list_worktrees(&entry.primary).unwrap_or_else(|_| entry.worktrees.clone());
+    // Fast path: repos with only their primary checkout have no linked worktrees
+    // to audit, so skip branch --merged, branch -vv, and status spawns.
+    if live_wts.len() <= 1 {
+        let mut wt_reports = Vec::new();
+        for (branch, path) in &live_wts {
+            let age = mtime_age(path, now);
+            if !filter_matches(compiled, &entry.repo, path, age) {
+                continue;
+            }
+            wt_reports.push(serde_json::json!({
+                "branch": branch,
+                "path": path,
+                "dirty": false,
+                "orphan": false,
+                "active": sessions.contains(path),
+                "merged": false,
+                "age_days": age.as_secs() / 86400,
+            }));
+        }
+        return (live_wts, wt_reports);
+    }
+
     let merged_set = merged_branches_for_repo(&entry.primary);
     let orphan_set = orphan_branches_for_repo(&entry.primary);
-    let dirty_flags: Vec<bool> = if live_wts.len() <= 2 {
-        live_wts.iter().map(|(_, p)| is_dirty(p)).collect()
-    } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = live_wts
+    // Bound inner concurrency to chunks of 4 so giant monoliths don't thrash disk I/O.
+    let mut dirty_flags: Vec<bool> = Vec::with_capacity(live_wts.len());
+    for chunk in live_wts.chunks(4) {
+        let mut chunk_flags: Vec<bool> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
                 .iter()
                 .map(|(_, p)| s.spawn(move || is_dirty(p)))
                 .collect();
@@ -1639,8 +1661,9 @@ fn audit_repo_worktrees(
                 .into_iter()
                 .map(|h| h.join().unwrap_or(false))
                 .collect()
-        })
-    };
+        });
+        dirty_flags.append(&mut chunk_flags);
+    }
     let mut wt_reports = Vec::new();
     for ((branch, path), dirty) in live_wts.iter().zip(dirty_flags.into_iter()) {
         let age = mtime_age(path, now);
@@ -1661,10 +1684,11 @@ fn audit_repo_worktrees(
 }
 
 fn is_dirty(path: &Path) -> bool {
-    // `--untracked-files=no` avoids 11s+ filesystem crawls per worktree on
-    // large monoliths while still detecting staged and unstaged tracked edits.
+    // `--no-optional-locks` avoids contending on `.git/index.lock` with live
+    // agents/Gradle; `--untracked-files=no` avoids 11s+ filesystem crawls per
+    // worktree on large monoliths while detecting all tracked staged/unstaged edits.
     let output = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
         .current_dir(path)
         .output();
     match output {
