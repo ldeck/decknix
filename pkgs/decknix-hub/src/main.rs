@@ -324,7 +324,9 @@ struct SinceReview {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct CheckDetail {
     name: String,
-    conclusion: Option<String>, // "SUCCESS", "FAILURE", "ACTION_REQUIRED", etc.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>, // "IN_PROGRESS", "QUEUED", "COMPLETED", etc. (CheckRun)
+    conclusion: Option<String>, // "SUCCESS", "FAILURE", "ACTION_REQUIRED", "PENDING", etc.
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
 }
@@ -334,6 +336,13 @@ struct CiStatus {
     status: String, // "pass", "fail", "running", "pending"
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+    /// True when at least one CheckRun is actively QUEUED or IN_PROGRESS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    building: Option<bool>,
+    /// True when a required build gate (e.g. "Required Builds Pass" or
+    /// "Build Complete (GitHub Actions)") is PENDING with zero CheckRuns active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_not_started: Option<bool>,
     /// Individual check results for granular filtering on the consumer side.
     #[serde(skip_serializing_if = "Option::is_none")]
     checks: Option<Vec<CheckDetail>>,
@@ -728,10 +737,25 @@ struct GhRepo {
 struct GhCheck {
     #[serde(default)]
     name: Option<String>,
+    /// `StatusContext` nodes carry `context` instead of `name` (e.g. "Required Builds Pass").
+    #[serde(default)]
+    context: Option<String>,
+    /// `CheckRun` nodes carry `status` ("QUEUED", "IN_PROGRESS", "COMPLETED", ...).
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
     conclusion: Option<String>,
-    #[serde(rename = "detailsUrl")]
+    #[serde(rename = "detailsUrl", alias = "targetUrl", default)]
     details_url: Option<String>,
+}
+
+fn is_required_build_gate_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("required builds pass")
+        || lower.contains("build complete (github actions)")
+        || lower.contains("build complete (build)")
 }
 
 /// Summarise CI checks into a single status with individual check details.
@@ -743,12 +767,28 @@ fn summarise_ci(checks: &Option<Vec<GhCheck>>) -> Option<CiStatus> {
     // If any failed → fail; if any pending/in_progress → running; else pass
     let mut has_fail = false;
     let mut has_pending = false;
+    let mut has_active_check_run = false;
+    let mut has_unstarted_required_gate = false;
     let mut url = None;
     let mut details: Vec<CheckDetail> = Vec::with_capacity(checks.len());
     for c in checks {
+        let check_name = c
+            .name
+            .clone()
+            .or_else(|| c.context.clone())
+            .unwrap_or_else(|| "unknown".into());
         let conc_str = c.conclusion.as_deref().or(c.state.as_deref());
+        let run_status = c.status.as_deref();
+        if matches!(
+            run_status,
+            Some("IN_PROGRESS") | Some("QUEUED") | Some("WAITING") | Some("PENDING")
+        ) {
+            has_active_check_run = true;
+            has_pending = true;
+        }
         details.push(CheckDetail {
-            name: c.name.clone().unwrap_or_else(|| "unknown".into()),
+            name: check_name.clone(),
+            status: c.status.clone(),
             conclusion: conc_str.map(|s| s.to_string()),
             url: c.details_url.clone(),
         });
@@ -768,10 +808,13 @@ fn summarise_ci(checks: &Option<Vec<GhCheck>>) -> Option<CiStatus> {
             }
             Some("SUCCESS") | Some("NEUTRAL") | Some("SKIPPED") => {}
             // Anything else (PENDING / IN_PROGRESS / QUEUED / EXPECTED / …)
-            // is still in-flight.
+            // is still in-flight or awaiting manual dispatch.
             Some(_) | None => {
                 if c.conclusion.is_none() {
                     has_pending = true;
+                    if c.status.is_none() && is_required_build_gate_name(&check_name) {
+                        has_unstarted_required_gate = true;
+                    }
                 }
             }
         }
@@ -786,6 +829,12 @@ fn summarise_ci(checks: &Option<Vec<GhCheck>>) -> Option<CiStatus> {
     Some(CiStatus {
         status: status.to_string(),
         url,
+        building: if has_active_check_run { Some(true) } else { None },
+        required_not_started: if !has_active_check_run && !has_fail && has_unstarted_required_gate {
+            Some(true)
+        } else {
+            None
+        },
         checks: if details.is_empty() { None } else { Some(details) },
     })
 }
@@ -3756,5 +3805,68 @@ mod tests {
         assert!(out["since_review"].get("diff_unchanged").is_none());
         let back: ReviewRequest = serde_json::from_value(out).unwrap();
         assert_eq!(back.since.since_review.unwrap().commits.len(), 1);
+    }
+
+    #[test]
+    fn summarise_ci_distinguishes_active_build_from_unstarted_required_gate() {
+        // Case 1: upside#22812 shape — Required Builds Pass + Build Complete (GitHub Actions)
+        // are StatusContext PENDING with no active CheckRun running.
+        let unstarted = vec![
+            GhCheck {
+                name: Some("Required Builds Status".into()),
+                context: None,
+                status: Some("COMPLETED".into()),
+                state: None,
+                conclusion: Some("SUCCESS".into()),
+                details_url: None,
+            },
+            GhCheck {
+                name: None,
+                context: Some("Build Complete (GitHub Actions)".into()),
+                status: None,
+                state: Some("PENDING".into()),
+                conclusion: None,
+                details_url: None,
+            },
+            GhCheck {
+                name: None,
+                context: Some("Required Builds Pass".into()),
+                status: None,
+                state: Some("PENDING".into()),
+                conclusion: None,
+                details_url: None,
+            },
+        ];
+        let ci = summarise_ci(&Some(unstarted)).unwrap();
+        assert_eq!(ci.status, "running");
+        assert_eq!(ci.building, None);
+        assert_eq!(ci.required_not_started, Some(true));
+        let checks = ci.checks.unwrap();
+        let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"Required Builds Pass"));
+        assert!(names.contains(&"Build Complete (GitHub Actions)"));
+
+        // Case 2: active CheckRun IN_PROGRESS (e.g. build.yaml dispatched)
+        let active = vec![
+            GhCheck {
+                name: Some("Build".into()),
+                context: None,
+                status: Some("IN_PROGRESS".into()),
+                state: None,
+                conclusion: None,
+                details_url: None,
+            },
+            GhCheck {
+                name: None,
+                context: Some("Required Builds Pass".into()),
+                status: None,
+                state: Some("PENDING".into()),
+                conclusion: None,
+                details_url: None,
+            },
+        ];
+        let ci2 = summarise_ci(&Some(active)).unwrap();
+        assert_eq!(ci2.building, Some(true));
+        assert_eq!(ci2.required_not_started, None);
     }
 }
