@@ -101,6 +101,10 @@ decknix conductor compose --channel pilot --key ORG-88 --template pr-delivery --
 # Inspect worker pool readiness & local LLM offload tiers
 decknix conductor status
 
+# Inspect or update Shared Topic Context (assembled for throwaway workers)
+decknix conductor context us-squad
+decknix conductor context us-squad --add-note "US prod deploys stay human-gated"
+
 # Preview or run a worker dispatch pass (or run continuously)
 decknix conductor tick --dry-run
 decknix conductor tick

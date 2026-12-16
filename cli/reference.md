@@ -2462,6 +2462,7 @@ Commands:
   compose  Publish a Directive packet into a channel immediately (optional pipeline start)
   tick     Run one worker-routing pass over new directives and ready pipeline phases
   status   Show Conductor worker pool readiness (local LLM tiers, active builders, queues)
+  context  Inspect or update the shared Topic/Tag Context bundle used by throwaway workers
   daemon   Run the Conductor worker daemon continuously
 
 Options:
@@ -2542,6 +2543,34 @@ Usage: decknix conductor status [OPTIONS]
 Options:
       --json
 
+
+  -h, --help
+          Print help
+```
+
+## `decknix conductor context`
+
+```text
+Inspect or update the shared Topic/Tag Context bundle used by throwaway workers
+
+Usage: decknix conductor context [OPTIONS] <CHANNEL>
+
+Arguments:
+  <CHANNEL>
+          Channel / topic name (e.g. us-squad, pr-reviews, ships)
+
+Options:
+      --mission <MISSION>
+          Optional mission ID to scope artifacts and history
+
+      --set-note <SET_NOTE>
+          Replace the pinned durable notes for this topic (~/.local/state/decknix/conductor/topics/<ch>/notes.md)
+
+      --add-note <ADD_NOTE>
+          Append a durable note line to this topic's shared context
+
+      --json
+          Output JSON
 
   -h, --help
           Print help

@@ -39,8 +39,32 @@ pub enum ConductorAction {
     Tick(TickArgs),
     /// Show Conductor worker pool readiness (local LLM tiers, active builders, queues)
     Status(StatusArgs),
+    /// Inspect or update the shared Topic/Tag Context bundle used by throwaway workers
+    Context(ContextArgs),
     /// Run the Conductor worker daemon continuously
     Daemon(DaemonArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ContextArgs {
+    /// Channel / topic name (e.g. us-squad, pr-reviews, ships)
+    pub channel: String,
+
+    /// Optional mission ID to scope artifacts and history
+    #[arg(long)]
+    pub mission: Option<String>,
+
+    /// Replace the pinned durable notes for this topic (~/.local/state/decknix/conductor/topics/<ch>/notes.md)
+    #[arg(long)]
+    pub set_note: Option<String>,
+
+    /// Append a durable note line to this topic's shared context
+    #[arg(long)]
+    pub add_note: Option<String>,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -146,12 +170,16 @@ pub struct WorkItem {
 pub struct DispatchPlan {
     pub mission_id: String,
     pub phase_id: Option<String>,
+    #[serde(default)]
+    pub channel: String,
     pub tier: ExecutionTier,
     pub executor: String,
     pub role: String,
     pub repo: Option<String>,
     pub fallback_reason: Option<String>,
     pub brief: String,
+    #[serde(default)]
+    pub topic_context: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +191,8 @@ pub struct ExecutionReceipt {
     pub summary: String,
     pub session_id: Option<String>,
     pub log_path: Option<String>,
+    #[serde(default)]
+    pub raw_output: Option<String>,
 }
 
 /// Select the cheapest capable execution tier for `executor`, honouring the
@@ -257,15 +287,237 @@ pub fn plan_work_batch(
         planned.push(DispatchPlan {
             mission_id: item.mission_id.clone(),
             phase_id: item.phase_id.clone(),
+            channel: item.channel.clone(),
             tier,
             executor: item.executor.clone(),
             role: item.role.clone(),
             repo: item.repo.clone(),
             fallback_reason,
             brief: build_scoped_brief(item),
+            topic_context: String::new(),
         });
     }
     (planned, deferred)
+}
+
+// ── Shared Topic/Tag Context & Ephemeral Follow-up Decisions (Slice 7) ──────
+
+pub const TOPIC_CONTEXT_MAX_BYTES: usize = 6144;
+
+pub fn default_topics_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/state/decknix/conductor/topics")
+}
+
+fn topic_notes_path(topics_dir: &Path, channel: &str) -> PathBuf {
+    let clean: String = channel
+        .trim()
+        .trim_start_matches('#')
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = if clean.is_empty() { "decisions".to_string() } else { clean };
+    topics_dir.join(dir).join("notes.md")
+}
+
+/// Assemble a compact (<= 6 KB) shared context bundle for a topic/channel from
+/// durable notes, recent answered Q&A in `bus.db`, active pipelines on the
+/// channel, and recent progress receipts — independent of any long-lived session.
+pub fn build_topic_context(
+    bus: &SqliteEventBus,
+    topics_dir: &Path,
+    channel: &str,
+    mission_id: Option<&str>,
+) -> String {
+    let clean = channel.trim().trim_start_matches('#');
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Ok(channels) = bus.list_channels() {
+        if let Some(ch) = channels.iter().find(|c| c.name == clean) {
+            let mut hdr = format!("## Topic #{}\n", ch.name);
+            if !ch.description.is_empty() {
+                hdr.push_str(&format!("Description: {}\n", ch.description));
+            }
+            if !ch.filter_tags.is_empty() {
+                hdr.push_str(&format!("Tags: {}\n", ch.filter_tags.join(", ")));
+            }
+            sections.push(hdr);
+        }
+    }
+
+    let notes_file = topic_notes_path(topics_dir, clean);
+    if let Ok(notes) = fs::read_to_string(&notes_file) {
+        let trimmed = notes.trim();
+        if !trimmed.is_empty() {
+            sections.push(format!("### Pinned Topic Notes\n{}\n", trimmed));
+        }
+    }
+
+    if let Ok(answers) = bus.recent_answers(20) {
+        let matching: Vec<_> = answers
+            .into_iter()
+            .filter(|a| {
+                a.channel == clean
+                    || mission_id.map(|m| a.mission_id == m).unwrap_or(false)
+            })
+            .take(8)
+            .collect();
+        if !matching.is_empty() {
+            let mut qa = String::from("### Recent Q&A Decisions on Topic\n");
+            for a in matching {
+                qa.push_str(&format!(
+                    "- [{}] {} -> chose '{}'{}\n",
+                    a.mission_id,
+                    a.title,
+                    a.choice,
+                    a.note
+                        .as_deref()
+                        .map(|n| format!(" (note: {})", n))
+                        .unwrap_or_default()
+                ));
+            }
+            sections.push(qa);
+        }
+    }
+
+    if let Ok(instances) = pipeline::list_instances(bus, false) {
+        let matching: Vec<_> = instances
+            .into_iter()
+            .filter(|inst| {
+                inst.channel == clean
+                    || mission_id.map(|m| inst.mission_id == m).unwrap_or(false)
+            })
+            .take(5)
+            .collect();
+        if !matching.is_empty() {
+            let mut pl = String::from("### Active Missions on Topic\n");
+            for inst in matching {
+                let sum = pipeline::summarize_instance(&inst);
+                pl.push_str(&format!(
+                    "- {} [{}] {}\n",
+                    sum.mission_id, sum.state, sum.phase_bar
+                ));
+            }
+            sections.push(pl);
+        }
+    }
+
+    if let Some(mid) = mission_id {
+        if let Ok(pkts) = bus.thread_history(mid, 6) {
+            let progress_pkts: Vec<_> = pkts.into_iter().filter(|p| p.topic == "progress").collect();
+            if !progress_pkts.is_empty() {
+                let mut pr = String::from("### Recent Worker Receipts\n");
+                for p in progress_pkts.iter().rev() {
+                    let summary = p
+                        .payload
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    pr.push_str(&format!("- [{}] {}\n", p.partition_key, summary));
+                }
+                sections.push(pr);
+            }
+        }
+    }
+
+    let mut combined = sections.join("\n");
+    if combined.len() > TOPIC_CONTEXT_MAX_BYTES {
+        combined.truncate(TOPIC_CONTEXT_MAX_BYTES);
+        combined.push_str("\n... [topic context truncated to 6KB budget]");
+    }
+    combined
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowupDecision {
+    pub title: String,
+    pub choices: Vec<String>,
+    pub priority: i32,
+}
+
+/// Extract an optional `{"decision": {"title": ..., "choices": [...], "priority": 1}}`
+/// JSON object from a throwaway ephemeral worker's stdout so Conductor can emit
+/// a decoupled follow-up DecisionCard on the same topic.
+pub fn extract_followup_decision(output: &str) -> Option<FollowupDecision> {
+    let stripped = crate::llm::strip_think_tags(output);
+    let val = crate::llm::extract_json_value(&stripped)?;
+    let dec = val.get("decision")?;
+    let title = dec.get("title")?.as_str()?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let choices: Vec<String> = dec
+        .get("choices")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if choices.is_empty() {
+        return None;
+    }
+    let priority = dec.get("priority").and_then(Value::as_i64).unwrap_or(1) as i32;
+    Some(FollowupDecision {
+        title,
+        choices,
+        priority: priority.clamp(0, 3),
+    })
+}
+
+fn which_exists(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn run_stateless_throwaway_worker(prompt: &str) -> Result<(String, String)> {
+    let (runner, mut cmd) = if which_exists("claude") {
+        let mut c = Command::new("claude");
+        c.args([
+            "-p",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--tools",
+            "",
+        ]);
+        ("claude-ephemeral", c)
+    } else if which_exists("pi") {
+        let mut c = Command::new("pi");
+        c.args([
+            "--print",
+            "--no-session",
+            "--no-context-files",
+            "--no-skills",
+            "--no-extensions",
+            "--no-tools",
+        ]);
+        ("pi-ephemeral", c)
+    } else {
+        anyhow::bail!("no stateless worker CLI found on PATH (expected 'claude' or 'pi')");
+    };
+
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("{} exited {}: {}", runner, out.status, err);
+    }
+    Ok((
+        runner.to_string(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    ))
 }
 
 // ── Worker Executor Trait & Live Implementation ─────────────────────────────
@@ -308,6 +560,7 @@ impl WorkerExecutor for RealWorkerExecutor {
                     summary: format!("queued deterministic tool '{}'", cmd_name),
                     session_id: None,
                     log_path: Some(log_str),
+                    raw_output: None,
                 }
             }
             ExecutionTier::LocalLlm => {
@@ -359,9 +612,58 @@ impl WorkerExecutor for RealWorkerExecutor {
                     summary,
                     session_id: None,
                     log_path: Some(log_str),
+                    raw_output: None,
                 }
             }
-            ExecutionTier::EphemeralAgent | ExecutionTier::WarmRepoAgent => {
+            ExecutionTier::EphemeralAgent => {
+                let mut full_prompt = String::new();
+                if !plan.topic_context.trim().is_empty() {
+                    full_prompt.push_str("# Shared Topic Context\n");
+                    full_prompt.push_str(plan.topic_context.trim());
+                    full_prompt.push_str("\n\n");
+                }
+                full_prompt.push_str("# Task\n");
+                full_prompt.push_str(&plan.brief);
+                full_prompt.push_str(
+                    "\n\nRespond concisely with your verified result. If a human decision is required before continuing, include a JSON object: {\"decision\": {\"title\": \"...\", \"choices\": [\"choice 1\", \"choice 2\"], \"priority\": 1}}.",
+                );
+                let (ok, summary, runner_id, raw_output) =
+                    match run_stateless_throwaway_worker(&full_prompt) {
+                        Ok((runner, stdout)) => {
+                            let _ = fs::write(
+                                &log_path,
+                                format!(
+                                    "[tier2a:{}] mission={} channel=#{}\n--- PROMPT ---\n{}\n--- OUTPUT ---\n{}\n",
+                                    runner, plan.mission_id, plan.channel, full_prompt, stdout
+                                ),
+                            );
+                            let short: String = stdout
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("completed")
+                                .chars()
+                                .take(160)
+                                .collect();
+                            (true, short, Some(runner), Some(stdout))
+                        }
+                        Err(e) => {
+                            let msg = format!("ephemeral worker error: {}", e);
+                            let _ = fs::write(&log_path, format!("[tier2a:ephemeral] {}\n", msg));
+                            (false, msg, None, None)
+                        }
+                    };
+                ExecutionReceipt {
+                    mission_id: plan.mission_id.clone(),
+                    phase_id: plan.phase_id.clone(),
+                    tier: plan.tier.clone(),
+                    ok,
+                    summary,
+                    session_id: runner_id,
+                    log_path: Some(log_str),
+                    raw_output,
+                }
+            }
+            ExecutionTier::WarmRepoAgent => {
                 let target = if plan.role.is_empty() {
                     "coordinator"
                 } else {
@@ -405,6 +707,7 @@ impl WorkerExecutor for RealWorkerExecutor {
                     summary,
                     session_id: Some(target.to_string()),
                     log_path: Some(log_str),
+                    raw_output: None,
                 }
             }
         }
@@ -522,7 +825,14 @@ pub fn run_conductor_tick(
     work_items.extend(collect_ready_pipeline_items(&instances));
     work_items.truncate(limit);
 
-    let (plans, deferred) = plan_work_batch(&work_items, llm_feed, busy_repos);
+    let (mut plans, deferred) = plan_work_batch(&work_items, llm_feed, busy_repos);
+    let topics_dir = default_topics_dir();
+    for plan in &mut plans {
+        if plan.tier == ExecutionTier::EphemeralAgent {
+            plan.topic_context =
+                build_topic_context(bus, &topics_dir, &plan.channel, Some(&plan.mission_id));
+        }
+    }
     let mut receipts = Vec::new();
 
     if !dry_run {
@@ -536,8 +846,8 @@ pub fn run_conductor_tick(
                 kind: "progress".into(),
                 schema_version: 1,
                 priority: 2,
-                channel: None,
-                tags: vec![rec.tier.label().to_string()],
+                channel: Some(plan.channel.clone()),
+                tags: vec![rec.tier.label().to_string(), plan.channel.clone()],
                 payload: json!({
                     "phase_id": rec.phase_id,
                     "tier": rec.tier,
@@ -547,6 +857,47 @@ pub fn run_conductor_tick(
                     "log_path": rec.log_path,
                 }),
             });
+            if let Some(ref raw) = rec.raw_output {
+                if let Some(dec) = extract_followup_decision(raw) {
+                    let choice_objs: Vec<Value> = dec
+                        .choices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, label)| {
+                            json!({
+                                "id": (i + 1).to_string(),
+                                "label": label,
+                                "recommended": i == 0,
+                            })
+                        })
+                        .collect();
+                    let _ = bus.publish(NewPacket {
+                        topic: "decisions.requests".into(),
+                        partition_key: plan.mission_id.clone(),
+                        parent_id: None,
+                        correlation_id: None,
+                        kind: "decision".into(),
+                        schema_version: 1,
+                        priority: dec.priority,
+                        channel: Some(plan.channel.clone()),
+                        tags: vec![plan.channel.clone(), "ephemeral-qa".into()],
+                        payload: json!({
+                            "title": dec.title,
+                            "mission_id": plan.mission_id,
+                            "channel": plan.channel,
+                            "context": rec.summary,
+                            "choices": choice_objs,
+                            "on_answer": {
+                                "kind": "spawn_ephemeral",
+                                "channel": plan.channel,
+                                "mission_id": plan.mission_id,
+                                "role": if plan.role.is_empty() { "verifier" } else { plan.role.as_str() },
+                                "prompt_template": "Human answered '{choice}' on '{title}'. Continue the task using the shared topic context and report back."
+                            }
+                        }),
+                    });
+                }
+            }
             receipts.push(rec);
         }
         if let Some(max_off) = directives.iter().map(|d| d.offset).max() {
@@ -731,6 +1082,49 @@ pub fn run(action: ConductorAction) -> Result<i32> {
             }
             Ok(0)
         }
+        ConductorAction::Context(args) => {
+            let clean = args.channel.trim().trim_start_matches('#').to_string();
+            let topics_dir = default_topics_dir();
+            let notes_file = topic_notes_path(&topics_dir, &clean);
+            if let Some(ref note) = args.set_note {
+                if let Some(parent) = notes_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&notes_file, format!("{}\n", note.trim()))?;
+            } else if let Some(ref line) = args.add_note {
+                if let Some(parent) = notes_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut existing = fs::read_to_string(&notes_file).unwrap_or_default();
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                existing.push_str(&format!("- {}\n", line.trim()));
+                fs::write(&notes_file, existing)?;
+            }
+            let ctx = build_topic_context(&bus, &topics_dir, &clean, args.mission.as_deref());
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "channel": clean,
+                        "notes_file": notes_file,
+                        "bytes": ctx.len(),
+                        "context": ctx,
+                    }))?
+                );
+            } else {
+                println!("Shared Topic Context for #{} ({} bytes)", clean, ctx.len());
+                println!("Notes file: {}", notes_file.display());
+                println!("------------------------------------------------------------");
+                if ctx.trim().is_empty() {
+                    println!("(empty — add durable facts with: decknix conductor context {} --add-note '...')", clean);
+                } else {
+                    println!("{}", ctx);
+                }
+            }
+            Ok(0)
+        }
         ConductorAction::Daemon(args) => {
             let interval = args.interval.max(5);
             loop {
@@ -766,6 +1160,7 @@ mod tests {
                 summary: "ok".into(),
                 session_id: Some("sess-fake".into()),
                 log_path: Some("/tmp/fake.log".into()),
+                raw_output: None,
             }
         }
     }
@@ -922,5 +1317,67 @@ mod tests {
         )
         .unwrap();
         assert!(plans2.is_empty());
+    }
+
+    #[test]
+    fn system_channels_persist_and_topic_context_includes_notes_and_recent_qa() {
+        let dir = tempdir().unwrap();
+        let bus = SqliteEventBus::open(&dir.path().join("bus.db")).unwrap();
+        let channels = bus.list_channels().unwrap();
+        let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"decisions"));
+        assert!(names.contains(&"pr-reviews"));
+        assert!(names.contains(&"ships"));
+
+        bus.upsert_channel("us-squad", "US delivery", &["us".into()], true)
+            .unwrap();
+        let req = bus
+            .publish(NewPacket {
+                topic: "decisions.requests".into(),
+                partition_key: "US-457".into(),
+                parent_id: None,
+                correlation_id: None,
+                kind: "decision".into(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some("us-squad".into()),
+                tags: vec!["us".into()],
+                payload: json!({
+                    "title": "Run offline dry-run first?",
+                    "choices": [{"id": "1", "label": "Yes"}],
+                    "on_answer": {
+                        "kind": "spawn_ephemeral",
+                        "channel": "us-squad",
+                        "mission_id": "US-457",
+                        "role": "verifier"
+                    }
+                }),
+            })
+            .unwrap();
+        let dispatch = crate::bus::resolve_on_answer_action(&req.payload, "1", None, Some("safe"));
+        assert!(matches!(
+            dispatch,
+            Some(crate::bus::AnswerDispatch::SpawnEphemeral { .. })
+        ));
+        bus.answer_decision(&req.id, "1", None, Some("safe")).unwrap();
+
+        let topics_dir = dir.path().join("topics");
+        let notes = topic_notes_path(&topics_dir, "us-squad");
+        fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, "- Always keep US prod gated\n").unwrap();
+
+        let ctx = build_topic_context(&bus, &topics_dir, "us-squad", Some("US-457"));
+        assert!(ctx.contains("Topic #us-squad"));
+        assert!(ctx.contains("Always keep US prod gated"));
+        assert!(ctx.contains("Run offline dry-run first? -> chose '1'"));
+        assert!(ctx.len() <= TOPIC_CONTEXT_MAX_BYTES + 80);
+
+        let dec = extract_followup_decision(
+            "Checked staging.\n{\"decision\": {\"title\": \"Promote to prd?\", \"choices\": [\"Promote\", \"Hold\"], \"priority\": 0}}",
+        )
+        .unwrap();
+        assert_eq!(dec.title, "Promote to prd?");
+        assert_eq!(dec.choices, vec!["Promote", "Hold"]);
+        assert_eq!(dec.priority, 0);
     }
 }

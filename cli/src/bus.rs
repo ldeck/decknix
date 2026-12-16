@@ -499,6 +499,17 @@ pub struct ChannelSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentAnswer {
+    pub card_id: String,
+    pub mission_id: String,
+    pub channel: String,
+    pub title: String,
+    pub choice: String,
+    pub note: Option<String>,
+    pub answered_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConductorSummary {
     pub version: u32,
     pub updated: String,
@@ -507,6 +518,8 @@ pub struct ConductorSummary {
     pub p1_count: usize,
     pub channels: Vec<ChannelSummary>,
     pub decisions: Vec<DecisionRecord>,
+    #[serde(default)]
+    pub recent_answers: Vec<RecentAnswer>,
     #[serde(default)]
     pub pipelines: Vec<crate::pipeline::PipelineSummary>,
     #[serde(default)]
@@ -526,6 +539,12 @@ pub enum AnswerDispatch {
         stage: Option<String>,
         rule: Option<String>,
         reason: String,
+    },
+    SpawnEphemeral {
+        channel: String,
+        mission_id: String,
+        role: String,
+        brief: String,
     },
 }
 
@@ -598,6 +617,50 @@ pub fn resolve_on_answer_action(
                 reason,
             })
         }
+        "spawn_ephemeral" => {
+            let channel = spec
+                .get("channel")
+                .or_else(|| oa.get("channel"))
+                .or_else(|| payload.get("channel"))
+                .and_then(Value::as_str)
+                .unwrap_or("decisions")
+                .trim_start_matches('#')
+                .to_string();
+            let mission_id = spec
+                .get("mission_id")
+                .or_else(|| oa.get("mission_id"))
+                .or_else(|| payload.get("mission_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("ephemeral")
+                .to_string();
+            let role = spec
+                .get("role")
+                .or_else(|| oa.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or("verifier")
+                .to_string();
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(decision)");
+            let template = spec
+                .get("prompt_template")
+                .or_else(|| oa.get("prompt_template"))
+                .and_then(Value::as_str)
+                .unwrap_or("Human answered '{choice}' on '{title}'. Execute the follow-up concisely and report the outcome.");
+            let mut brief = template
+                .replace("{choice}", edited_text.unwrap_or(choice))
+                .replace("{title}", title);
+            if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
+                brief.push_str(&format!("\n\nHuman note: {}", n));
+            }
+            Some(AnswerDispatch::SpawnEphemeral {
+                channel,
+                mission_id,
+                role,
+                brief,
+            })
+        }
         _ => None,
     }
 }
@@ -657,6 +720,37 @@ pub fn execute_answer_dispatch(action: &AnswerDispatch) -> Result<String> {
                 anyhow::bail!("decknix router ack {} exited with {}", subject, st);
             }
             Ok(format!("acknowledged {} in router", subject))
+        }
+        AnswerDispatch::SpawnEphemeral {
+            channel,
+            mission_id,
+            role,
+            brief,
+        } => {
+            let (db_path, _) = default_bus_paths();
+            let bus = SqliteEventBus::open(&db_path)?;
+            let pkt = bus.publish(NewPacket {
+                topic: "directives".into(),
+                partition_key: mission_id.clone(),
+                parent_id: None,
+                correlation_id: None,
+                kind: "ephemeral-followup".into(),
+                schema_version: 1,
+                priority: 1,
+                channel: Some(channel.clone()),
+                tags: vec![channel.clone(), role.clone(), "ephemeral".into()],
+                payload: json!({
+                    "channel": channel,
+                    "mission_id": mission_id,
+                    "role": role,
+                    "execution": "ephemeral",
+                    "prompt": brief,
+                }),
+            })?;
+            Ok(format!(
+                "queued throwaway {} worker on #{} ({})",
+                role, channel, pkt.id
+            ))
         }
     }
 }
@@ -779,9 +873,78 @@ impl SqliteEventBus {
             "ALTER TABLE decisions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Seed built-in system channels so #decisions, #pr-reviews and #ships stay
+        // visible in the Conductor channel rail even at inbox zero.
+        let now = now_epoch();
+        for (name, desc, tags_json) in [
+            ("decisions", "Active session & pipeline Q&A decisions", r#"["decisions"]"#),
+            ("pr-reviews", "PR review findings, approvals & bot-PR triage", r#"["pr-reviews","reviews"]"#),
+            ("ships", "Deploys, promotions & ship-gate decisions", r#"["ships","deploy"]"#),
+        ] {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO channels (name, description, filter_tags_json, pinned, created_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![name, desc, tags_json, now],
+            );
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn recent_answers(&self, limit: usize) -> Result<Vec<RecentAnswer>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("bus mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT d.card_id, d.mission_id, d.channel, COALESCE(d.answered_at, d.created_at),
+                    p.payload_json,
+                    (SELECT ap.payload_json FROM packets ap
+                     WHERE ap.topic = 'decisions.answers'
+                       AND ap.parent_id = d.card_id
+                     ORDER BY ap.offset DESC LIMIT 1)
+             FROM decisions d
+             JOIN packets p ON p.offset = d.packet_offset
+             WHERE d.status = 'answered'
+             ORDER BY COALESCE(d.answered_at, d.created_at) DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let pj: String = r.get(4)?;
+            let aj: Option<String> = r.get(5)?;
+            let payload: Value = serde_json::from_str(&pj).unwrap_or(Value::Null);
+            let ans_val: Value = aj
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled decision)")
+                .to_string();
+            let choice = ans_val
+                .get("choice")
+                .and_then(Value::as_str)
+                .unwrap_or("answered")
+                .to_string();
+            let note = ans_val
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Ok(RecentAnswer {
+                card_id: r.get(0)?,
+                mission_id: r.get(1)?,
+                channel: r.get(2)?,
+                title,
+                choice,
+                note,
+                answered_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> Result<T>
@@ -847,6 +1010,7 @@ impl SqliteEventBus {
                 });
             }
         }
+        let recent_answers = self.recent_answers(20).unwrap_or_default();
         Ok(ConductorSummary {
             version: 1,
             updated: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -855,6 +1019,7 @@ impl SqliteEventBus {
             p1_count: p1,
             channels: ch_summaries,
             decisions,
+            recent_answers,
             pipelines,
             portfolio_mermaid,
         })
@@ -1889,7 +2054,9 @@ mod tests {
         let (summary_path, summary) = bus.export_summary(&tmp.path().join("hub"), now).unwrap();
         assert!(summary_path.exists());
         assert_eq!(summary.open_decisions, 0);
-        assert_eq!(summary.channels.len(), 2);
+        // 3 seeded built-in system channels (decisions, pr-reviews, ships) + pilot
+        assert_eq!(summary.channels.len(), 4);
+        assert_eq!(summary.recent_answers.len(), 1);
     }
 
     #[test]

@@ -96,3 +96,9 @@ Derived from [spec.md](./spec.md). Each slice delivers runnable, tested value in
   - Weekly SQLite compaction & gzipped JSONL archival of closed missions older than 30 days.
   - `decknix perf` / `decknix-perf-hitch` benchmark suite asserting `<20ms` Emacs paint and `<10ms` CLI poll latency.
   - Documented `EventBus` adapter contract (JSON Schema + topic naming) ready for an optional cloud Kafka / Redpanda / PubSub bridge when cloud-deployed agents are introduced.
+
+---
+
+## Slice 7: Persistent Channels, Shared Topic Context & Throwaway Ephemeral Workers (`decknix` + `deckmacs`) ✓
+
+- **Status:** **Completed** (built-in system channels `#decisions`, `#pr-reviews`, `#ships` permanently seeded in `SqliteEventBus::open`; `recent_answers` exported to `conductor-summary.json` and rendered under `RECENT Q&A` in `*Conductor*`; `decknix conductor context <channel> [--add-note|--set-note]` + `T`/`C-u T` in Emacs assemble <=6 KB topic-scoped context from notes, recent Q&A, active pipelines, and worker receipts; `ExecutionTier::EphemeralAgent` now spawns stateless headless throwaway workers `claude -p` / `pi --print` with zero Emacs buffer bloat and parses follow-up `{"decision": ...}` JSON blocks into decoupled `spawn_ephemeral` `DecisionCards`).

@@ -1392,7 +1392,7 @@ pub fn strip_think_tags(s: &str) -> String {
     }
 }
 
-fn extract_json_value(s: &str) -> Option<Value> {
+pub fn extract_json_value(s: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
         return Some(v);
     }
