@@ -121,14 +121,30 @@ pub fn filter_logins(
 }
 
 pub fn run_check_cmd(cmd: &str) -> bool {
-    Command::new("/bin/sh")
+    let Ok(mut child) = Command::new("/bin/sh")
         .args(["-c", cmd])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 pub fn check_all(entries: &[(String, LoginSpec)]) -> Vec<LoginStatus> {
@@ -257,7 +273,7 @@ pub fn run(args: &LoginArgs) -> i32 {
             println!("  \x1b[32m✓\x1b[0m {} authenticated", st.name);
             if matches!(
                 st.name.as_str(),
-                "kargo" | "gh" | "atlassian" | "gcloud" | "claude" | "codex" | "pi-codex" | "vertex"
+                "kargo" | "gh" | "atlassian" | "gcloud" | "gdrive" | "claude" | "codex" | "pi-codex" | "vertex"
             ) {
                 refresh_hub = true;
             }

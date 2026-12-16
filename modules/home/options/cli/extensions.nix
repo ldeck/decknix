@@ -176,9 +176,9 @@ in {
         };
         vertex = {
           org = mkDefault "ai";
-          description = mkDefault "Google Cloud Vertex AI (ADC for Gemini)";
+          description = mkDefault "Google Cloud Vertex AI (ADC + Drive for Gemini)";
           check = mkDefault "gcloud auth application-default print-access-token >/dev/null 2>&1";
-          login = mkDefault "gcloud auth application-default login";
+          login = mkDefault "gcloud auth login --update-adc --enable-gdrive-access";
         };
       } // optionalAttrs (config.decknix.ai.antigravity.enable or false) {
         antigravity = {
