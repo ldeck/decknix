@@ -1557,9 +1557,98 @@ fn get_active_sessions() -> HashSet<PathBuf> {
     sessions
 }
 
+fn merged_branches_for_repo(primary: &Path) -> HashSet<String> {
+    let mut merged = HashSet::new();
+    for base in &[
+        "origin/main",
+        "origin/master",
+        "origin/development",
+        "main",
+        "master",
+        "development",
+    ] {
+        if let Ok(o) = Command::new("git")
+            .args(["branch", "--merged", base])
+            .current_dir(primary)
+            .output()
+        {
+            if o.status.success() {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let b = line
+                        .trim()
+                        .trim_start_matches('*')
+                        .trim_start_matches('+')
+                        .trim();
+                    if !b.is_empty() {
+                        merged.insert(b.to_string());
+                    }
+                }
+                break;
+            }
+        }
+    }
+    merged
+}
+
+fn orphan_branches_for_repo(primary: &Path) -> HashSet<String> {
+    let mut orphans = HashSet::new();
+    if let Ok(o) = Command::new("git")
+        .args(["branch", "-vv"])
+        .current_dir(primary)
+        .output()
+    {
+        if o.status.success() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if line.contains(": gone]") {
+                    let trimmed = line
+                        .trim()
+                        .trim_start_matches('*')
+                        .trim_start_matches('+')
+                        .trim();
+                    if let Some(branch) = trimmed.split_whitespace().next() {
+                        orphans.insert(branch.to_string());
+                    }
+                }
+            }
+        }
+    }
+    orphans
+}
+
+fn audit_repo_worktrees(
+    entry: &WorktreeEntry,
+    sessions: &HashSet<PathBuf>,
+    compiled: &CompiledFilter,
+    now: SystemTime,
+) -> (Vec<(String, PathBuf)>, Vec<serde_json::Value>) {
+    if !entry.primary.exists() {
+        return (entry.worktrees.clone(), Vec::new());
+    }
+    let live_wts = list_worktrees(&entry.primary).unwrap_or_else(|_| entry.worktrees.clone());
+    let merged_set = merged_branches_for_repo(&entry.primary);
+    let orphan_set = orphan_branches_for_repo(&entry.primary);
+    let mut wt_reports = Vec::new();
+    for (branch, path) in &live_wts {
+        let age = mtime_age(path, now);
+        if !filter_matches(compiled, &entry.repo, path, age) {
+            continue;
+        }
+        wt_reports.push(serde_json::json!({
+            "branch": branch,
+            "path": path,
+            "dirty": is_dirty(path),
+            "orphan": orphan_set.contains(branch),
+            "active": sessions.contains(path),
+            "merged": merged_set.contains(branch),
+            "age_days": age.as_secs() / 86400,
+        }));
+    }
+    (live_wts, wt_reports)
+}
+
 fn is_dirty(path: &Path) -> bool {
     let output = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--untracked-files=normal"])
         .current_dir(path)
         .output();
     match output {
@@ -2654,31 +2743,83 @@ fn main() -> anyhow::Result<()> {
                 }
                 WtAction::Audit { json, filter, clean, apply } => {
                     let compiled = compile_filter(&filter)?;
-                    let registry = load_registry()?;
+                    let mut registry = load_registry()?;
                     let sessions = get_active_sessions();
                     let now = SystemTime::now();
+                    let now_ts = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+
+                    // Discover any newly cloned workspace repos not yet present in worktrees.el.
+                    let known_primaries: HashSet<PathBuf> = registry
+                        .iter()
+                        .map(|e| e.primary.canonicalize().unwrap_or_else(|_| e.primary.clone()))
+                        .collect();
+                    for clone_path in repo_sync::configured_clone_paths() {
+                        let canon = clone_path.canonicalize().unwrap_or_else(|_| clone_path.clone());
+                        if !known_primaries.contains(&canon) {
+                            if let Some(repo_id) = get_repo_identity(&clone_path) {
+                                if !registry.iter().any(|e| e.repo == repo_id) {
+                                    registry.push(WorktreeEntry {
+                                        repo: repo_id,
+                                        primary: clone_path,
+                                        worktrees: Vec::new(),
+                                        ts: 0.0,
+                                        stale: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
 
                     if clean {
+                        // Refresh worktrees live before running clean.
+                        for entry in &mut registry {
+                            if entry.primary.exists() {
+                                if let Ok(wts) = list_worktrees(&entry.primary) {
+                                    entry.worktrees = wts;
+                                    entry.ts = now_ts;
+                                }
+                            }
+                        }
                         run_clean(&registry, &sessions, &compiled, /*orphans_only*/ false, /*require_merged*/ true, apply);
                     } else if json {
-                        let mut report = Vec::new();
-                        for entry in &registry {
-                            let mut wt_reports = Vec::new();
-                            if entry.primary.exists() {
-                                for (branch, path) in &entry.worktrees {
-                                    let age = mtime_age(path, now);
-                                    if !filter_matches(&compiled, &entry.repo, path, age) { continue; }
+                        // Probe repos concurrently (bounded chunks) with per-repo merged/orphan sets
+                        // so `decknix wt audit --json` stays fresh and finishes in ~1-2s instead of >60s.
+                        let mut results: Vec<(usize, Vec<(String, PathBuf)>, Vec<serde_json::Value>)> =
+                            Vec::with_capacity(registry.len());
+                        for chunk_start in (0..registry.len()).step_by(8) {
+                            let chunk_end = (chunk_start + 8).min(registry.len());
+                            let slice = &registry[chunk_start..chunk_end];
+                            let mut chunk_res: Vec<(usize, Vec<(String, PathBuf)>, Vec<serde_json::Value>)> =
+                                std::thread::scope(|s| {
+                                    let handles: Vec<_> = slice
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(offset, entry)| {
+                                            let idx = chunk_start + offset;
+                                            let sess_ref = &sessions;
+                                            let comp_ref = &compiled;
+                                            s.spawn(move || {
+                                                let (wts, reports) =
+                                                    audit_repo_worktrees(entry, sess_ref, comp_ref, now);
+                                                (idx, wts, reports)
+                                            })
+                                        })
+                                        .collect();
+                                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                                });
+                            results.append(&mut chunk_res);
+                        }
+                        results.sort_by_key(|(idx, _, _)| *idx);
 
-                                    wt_reports.push(serde_json::json!({
-                                        "branch": branch,
-                                        "path": path,
-                                        "dirty": is_dirty(path),
-                                        "orphan": is_orphan(&entry.primary, branch),
-                                        "active": sessions.contains(path),
-                                        "merged": is_merged(&entry.primary, branch),
-                                        "age_days": age.as_secs() / 86400,
-                                    }));
-                                }
+                        let mut changed = false;
+                        let mut report = Vec::with_capacity(registry.len());
+                        for (idx, live_wts, wt_reports) in results {
+                            let entry = &mut registry[idx];
+                            if entry.primary.exists() && entry.worktrees != live_wts {
+                                entry.worktrees = live_wts;
+                                entry.ts = now_ts;
+                                entry.stale = false;
+                                changed = true;
                             }
                             report.push(serde_json::json!({
                                 "repo": entry.repo,
@@ -2687,15 +2828,28 @@ fn main() -> anyhow::Result<()> {
                                 "worktrees": wt_reports,
                             }));
                         }
+                        if changed {
+                            let _ = with_lock(|| save_registry(&registry));
+                        }
                         println!("{}", serde_json::to_string_pretty(&report)?);
                     } else {
                         println!("{}", styled_str("Worktree Audit Report", &[Style::B, Style::U]));
-                        for entry in &registry {
+                        let mut changed = false;
+                        for entry in &mut registry {
                             if !entry.primary.exists() {
                                 if !filter_matches(&compiled, &entry.repo, &entry.primary, Duration::from_secs(0)) { continue; }
                                 println!("{} - {} ({})", styled_str(&entry.repo, &[Style::B, Style::Cyan]), styled_str("STALE (primary missing)", &[Style::Green]), entry.primary.display());
                                 continue;
                             }
+                            let live_wts = list_worktrees(&entry.primary).unwrap_or_else(|_| entry.worktrees.clone());
+                            if entry.worktrees != live_wts {
+                                entry.worktrees = live_wts;
+                                entry.ts = now_ts;
+                                entry.stale = false;
+                                changed = true;
+                            }
+                            let merged_set = merged_branches_for_repo(&entry.primary);
+                            let orphan_set = orphan_branches_for_repo(&entry.primary);
                             let mut printed_header = false;
                             for (branch, path) in &entry.worktrees {
                                 let age = mtime_age(path, now);
@@ -2706,14 +2860,16 @@ fn main() -> anyhow::Result<()> {
                                 }
                                 let mut issues = Vec::new();
                                 if is_dirty(path) { issues.push(styled_str("DIRTY", &[Style::Green])); }
-                                if is_orphan(&entry.primary, branch) { issues.push(styled_str("ORPHAN (upstream gone)", &[Style::Green])); }
+                                if orphan_set.contains(branch) { issues.push(styled_str("ORPHAN (upstream gone)", &[Style::Green])); }
                                 if sessions.contains(path) { issues.push(styled_str("SESSION ACTIVE", &[Style::Cyan])); }
-                                let merged = is_merged(&entry.primary, branch);
-                                if merged { issues.push(styled_str("MERGED", &[Style::Dim])); }
+                                if merged_set.contains(branch) { issues.push(styled_str("MERGED", &[Style::Dim])); }
 
                                 let status = if issues.is_empty() { "[OK]".to_string() } else { issues.join(", ") };
                                 println!("  \u{2514}\u{2500} {} -> {} [{}]", styled_str(branch, &[Style::Dim]), path.display(), status);
                             }
+                        }
+                        if changed {
+                            let _ = with_lock(|| save_registry(&registry));
                         }
                     }
                 }
@@ -3310,5 +3466,69 @@ org-config = "~/Code/my-org/decknix-config"
         assert!(!plist_xml_is_persistent_daemon(on_demand));
         assert!(!plist_xml_is_persistent_daemon(interval));
         assert!(!plist_xml_is_persistent_daemon(calendar));
+    }
+
+    #[test]
+    fn audit_repo_worktrees_discovers_newly_created_worktree_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("upside");
+        let wt_dir = tmp.path().join("upside-worktrees/US-518-chilhomes-hold");
+        fs::create_dir_all(&primary).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run_git(&primary, &["init", "-q", "-b", "development"]);
+        fs::write(primary.join("README.md"), "init\n").unwrap();
+        run_git(&primary, &["add", "README.md"]);
+        run_git(&primary, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "US-518-chilhomes-hold",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_dir.join("README.md"), "committed on branch\n").unwrap();
+        run_git(&wt_dir, &["add", "README.md"]);
+        run_git(&wt_dir, &["commit", "-q", "-m", "branch work"]);
+        fs::write(wt_dir.join("README.md"), "edited uncommitted\n").unwrap();
+
+        // Simulate stale worktrees.el entry that only knew about the primary branch
+        let stale_entry = WorktreeEntry {
+            repo: "example/upside".to_string(),
+            primary: primary.clone(),
+            worktrees: vec![("development".to_string(), primary.clone())],
+            ts: 0.0,
+            stale: false,
+        };
+        let compiled = compile_filter(&WtFilter {
+            regex: None,
+            older_than: None,
+        })
+        .unwrap();
+        let (live_wts, reports) =
+            audit_repo_worktrees(&stale_entry, &HashSet::new(), &compiled, SystemTime::now());
+        assert!(live_wts.iter().any(|(b, _)| b == "US-518-chilhomes-hold"));
+        let us518 = reports
+            .iter()
+            .find(|r| r["branch"] == "US-518-chilhomes-hold")
+            .expect("new worktree must appear in audit JSON");
+        assert_eq!(us518["dirty"], true);
+        assert_eq!(us518["merged"], false);
     }
 }
